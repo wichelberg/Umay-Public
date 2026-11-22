@@ -313,6 +313,11 @@ def type_tier(info, url="", submit=False):
     return 2, ""
 
 
+def _host(tab):
+    """The tab's site ("www." off): the place an "always yes" (always_yes.py) is kept for."""
+    return (urlparse(str(tab.get("url") or "")).hostname or "").lower().removeprefix("www.")
+
+
 def _approve(tier, why, key, **kwargs):
     """Asks for tier 2 and 3 (tier 3 with its warning first); True for tier 1."""
     if tier <= 1:
@@ -530,7 +535,7 @@ def _click(tab, ref):
     info = _info(tab, ref)
     target = _name(info)
     tier, why = click_tier(info, tab.get("url"))
-    if not _approve(tier, why, "confirm_web_click", target=target, title=_short(tab["title"])):
+    if not _approve(tier, why, "confirm_web_click", target=target, title=_short(tab["title"]), site=_host(tab)):
         return _declined()
     return click_now(tab, ref, target)
 
@@ -559,7 +564,8 @@ def _type(tab, ref, text, submit, action="type"):
         key = "confirm_web_select"
     else:
         key = "confirm_web_type_submit" if submit else "confirm_web_type"
-    if not _approve(tier, why, key, text=_shown(text, tier, info), target=target, title=_short(tab["title"])):
+    if not _approve(tier, why, key, text=_shown(text, tier, info), target=target, title=_short(tab["title"]),
+                    site=_host(tab)):
         return _declined()
     _page(tab, "type", ref, text, bool(submit))
     if action == "select":
@@ -572,7 +578,7 @@ def _check(tab, ref, on):
     target = _name(info)
     tier, why = type_tier(info, tab.get("url"))
     if not _approve(tier, why, "confirm_web_check" if on else "confirm_web_uncheck", target=target,
-                    title=_short(tab["title"])):
+                    title=_short(tab["title"]), site=_host(tab)):
         return _declined()
     _page(tab, "check", ref, bool(on))
     return f"{'Ticked' if on else 'Unticked'} {target}."
@@ -636,7 +642,7 @@ def _find(tab, text):
 def _download(tab, ref, url):
     if ref:
         target = _target(tab, ref)
-        if not _ask("confirm_web_download", what=target, title=_short(tab["title"])):
+        if not _ask("confirm_web_download", what=target, title=_short(tab["title"]), site=_host(tab)):
             return _declined()
         found = _page(tab, "media", ref, uuid.uuid4().hex)
         if found.get("url"):
@@ -645,7 +651,7 @@ def _download(tab, ref, url):
         return f"Saved {target} to {_save_blob(tab, found, DOWNLOADS_DIR, name)}"
     if urlparse(url).scheme not in ("http", "https"):
         raise ToolError("Give the element's number (`ref`) or a full http(s) `url` to download.")
-    if not _ask("confirm_web_download", what=_short(url, 300), title=_short(tab["title"])):
+    if not _ask("confirm_web_download", what=_short(url, 300), title=_short(tab["title"]), site=_host(tab)):
         return _declined()
     return _browser_download(url)
 

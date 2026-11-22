@@ -17,8 +17,12 @@ The model file is in the OS cache after the first load: the server is up in ~6 s
 - Gives way: `yield_to_reply` (a normal reply needs the card: `local_llm.working`) stops an idle GPU server.
 - While it runs on the GPU voice_guard loads nothing ahead (the talker, Whisper, the voice) and the memory's work waits
   (`local_llm.quiet`).
+- SHARED (2026-11-22, the owner's always-on Inkling 2 Mini): UMAY_CODING_MODEL empty and the big-model backend on
+  (`shared()`): coding mode sends its requests to that server (llama_server, with UMAY_CODING_THINK_BUDGET or 256) and
+  starts, stops and yields nothing of its own; in a game it refuses (GAME_REFUSAL, GAME_STOPPED mid-task).
 Settings: UMAY_CODING_MODEL, UMAY_CODING_EXE (else UMAY_LLAMA_EXE), UMAY_CODING_PORT (52628), UMAY_CODING_CONTEXT
-(12288), UMAY_CODING_GPU_LAYERS (37), UMAY_CODING_ARGS, UMAY_CODING_IDLE_MINUTES, UMAY_CODING_GAME_THREADS.
+(12288), UMAY_CODING_GPU_LAYERS (37), UMAY_CODING_ARGS, UMAY_CODING_IDLE_MINUTES, UMAY_CODING_GAME_THREADS,
+UMAY_CODING_THINK_BUDGET (empty: thinking off; a number: that thinking budget, for a model that always thinks).
 """
 import os
 import shlex
@@ -51,6 +55,30 @@ def _env(name, default=""):
     return os.environ.get(name, "").strip() or default
 
 
+GAME_REFUSAL = "I can't do coding mode during a game, dear: my model is off while you play. Ask me again after the game."
+GAME_STOPPED = "A game started, so I stopped: my model is off while you play. What I already changed is in the Changes tab."
+SHARED_THINK_BUDGET = 256     # measured in coding_spike on Inkling (10/10)
+
+
+def shared():
+    """No coding model of its own (UMAY_CODING_MODEL empty) and the big-model backend is on (local_llm.llama(): the
+    owner's always-on Inkling 2 Mini, 2026-11-22): coding mode uses that one server. A second copy would not fit on the
+    card. Then nothing here starts, stops or yields a server, and in a game coding mode says no (the owner's rule: no
+    RAM-only coding in a game)."""
+    if _env("UMAY_CODING_MODEL"):
+        return False
+    try:
+        import local_llm    # (imports this module lazily too)
+        return local_llm.llama()
+    except Exception:
+        return False
+
+
+def in_game():
+    """Shared and a game has the machine: coding mode refuses (GAME_REFUSAL)."""
+    return shared() and llama_server.hold["on"]
+
+
 def exe():
     return Path(_env("UMAY_CODING_EXE") or _env("UMAY_LLAMA_EXE") or str(DEFAULT_EXE))
 
@@ -60,7 +88,9 @@ def model_path():
 
 
 def available():
-    """The settings name a model file and a llama-server.exe that exist."""
+    """The settings name a model file and a llama-server.exe that exist (or coding mode shares the big model)."""
+    if shared():
+        return True
     return bool(_env("UMAY_CODING_MODEL")) and model_path().is_file() and exe().is_file()
 
 
@@ -76,6 +106,8 @@ def port():
 
 
 def context():
+    if shared():
+        return llama_server.context()
     return _int("UMAY_CODING_CONTEXT", CONTEXT_DEFAULT, 2048)
 
 
@@ -105,13 +137,24 @@ def game_threads():
     return _int("UMAY_CODING_GAME_THREADS", max(2, cores // 2), 1)
 
 
+def thinking():
+    """The thinking flags. UMAY_CODING_THINK_BUDGET empty: thinking off (TwIL). A number N: effort none + an N-token
+    thinking budget, for Inkling 2 Mini (2026-11-22): it always thinks, and thinking off (`--reasoning off` or a budget of
+    0) made it write empty thinking blocks until the token cap; 16 is the least that worked, 256 was measured in coding_spike
+    (10/10 tasks)."""
+    budget = _env("UMAY_CODING_THINK_BUDGET")
+    if not budget.isdigit() or int(budget) == 0:
+        return ["--reasoning", "off"]
+    return ["--reasoning-effort", "none", "--reasoning-budget", budget]
+
+
 def command(mode=None):
-    """The command line: the pinned part (thinking off, one slot, local only) + UMAY_CODING_ARGS. "gpu": partial offload
+    """The command line: the pinned part (thinking, one slot, local only) + UMAY_CODING_ARGS. "gpu": partial offload
     (UMAY_CODING_GPU_LAYERS); "cpu" (a game): no layer on the card, a few threads."""
     mode = mode or wanted_mode()
     layers = 0 if mode == "cpu" else _int("UMAY_CODING_GPU_LAYERS", GPU_LAYERS_DEFAULT)
     return [str(exe()), "-m", str(model_path()), "-c", str(context()), "--host", "127.0.0.1", "--port", str(port()),
-            "-ngl", str(layers), "-np", "1", "--jinja", "--reasoning", "off", "--alias", SERVED_NAME,
+            "-ngl", str(layers), "-np", "1", "--jinja", *thinking(), "--alias", SERVED_NAME,
             *(["-t", str(game_threads())] if mode == "cpu" else []),
             *shlex.split(_env("UMAY_CODING_ARGS", DEFAULT_ARGS), posix=False)]
 
@@ -160,13 +203,19 @@ def vram_mb():
 
 
 def warming():
+    if shared():
+        import local_llm
+        return local_llm.warming()
     return _state["warming"] > 0
 
 
 def stop(force=False):
     """Ends the server THIS process started (its VRAM and RAM come back). False, nothing done, while a request is in
     flight unless `force`. Only our own process: stop() once killed a server on the port that a test run (another process)
-    had nothing to do with, and a task of the spike died of it (2026-11-18); leftovers are `cleanup`'s."""
+    had nothing to do with, and a task of the spike died of it (2026-11-18); leftovers are `cleanup`'s. Shared: there is
+    none of its own, and the big model is never stopped from here."""
+    if shared():
+        return True
     with _lock:
         if _state["inflight"] and not force:
             return False
@@ -248,7 +297,12 @@ def ensure():
     """Makes the server answer, in the mode the moment asks for (`wanted_mode`: on the card, or RAM only in a game); blocks
     up to START_SECONDS. A server of the other mode (or an orphan of an earlier Umay) is ended and started again, unless a
     request is in flight. Raises requests.ConnectionError when it can't: the files are missing, a game started while it
-    loaded, or it doesn't come up."""
+    loaded, or it doesn't come up. Shared: the big model's server (refused in a game)."""
+    if shared():
+        if llama_server.hold["on"]:
+            raise requests.ConnectionError(GAME_REFUSAL)
+        llama_server.ensure()
+        return
     mode = wanted_mode()
     with _lock:
         if answers():
@@ -302,7 +356,14 @@ def ensure():
 def post_chat(body, timeout=600):
     """POSTs an OpenAI-style chat body (starting the server first if needed); the Response. Never ended meanwhile. If the
     connection breaks under it (a game started and the GPU server was stopped, or it crashed) it is asked once more
-    from a server started the way the moment asks for."""
+    from a server started the way the moment asks for. Shared: the big model's server, with coding's thinking budget
+    (UMAY_CODING_THINK_BUDGET, else SHARED_THINK_BUDGET); refused in a game."""
+    if shared():
+        if llama_server.hold["on"]:
+            raise requests.ConnectionError(GAME_REFUSAL)
+        budget = _env("UMAY_CODING_THINK_BUDGET")
+        return llama_server.post_chat({**body, **llama_server.think_field(
+            int(budget) if budget.isdigit() else SHARED_THINK_BUDGET)}, timeout=timeout)
     for attempt in (1, 2):
         ensure()
         with _lock:
@@ -320,7 +381,12 @@ def post_chat(body, timeout=600):
 
 def warm(prime=None, done=None):
     """The coding window opened: starts the server in the background (and `prime()`, a first small request), so the first
-    task doesn't wait for it. Returns at once; `done()` after, however it went. Also in a game (RAM only)."""
+    task doesn't wait for it. Returns at once; `done()` after, however it went. Also in a game (RAM only). Shared: the big
+    model's warm-up (local_llm.warm, nothing in a game)."""
+    if shared():
+        import local_llm
+        local_llm.warm(prime=prime, key="coding", done=done)
+        return
     if not available() or warming():
         return
     _state["warming"] += 1
@@ -344,7 +410,9 @@ def warm(prime=None, done=None):
 
 def yield_to_reply():
     """A normal reply needs the card (local_llm.working): an idle coding server goes. One serving a task stays: that
-    reply then shares the card (slower). A RAM-only server (a game) isn't on the card: it stays."""
+    reply then shares the card (slower). A RAM-only server (a game) isn't on the card: it stays. Shared: nothing to give."""
+    if shared():
+        return False
     if on_gpu() and not _state["inflight"] and not warming():
         stop()
         return True

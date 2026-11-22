@@ -22,8 +22,10 @@ from datetime import datetime
 from pathlib import Path
 
 import ai_assistant
+import always_yes
 import calls
 import claude_bridge
+import companion
 import eyes
 import i18n
 import memory_cortex
@@ -41,6 +43,25 @@ SCREENSHOT_COMMANDS = ("/ss", "/ekran")
 CAMERA_COMMANDS = ("/kamera", "/camera")
 CALL_COMMANDS = ("/ara", "/call")
 CREDIT_COMMANDS = ("/kredi", "/credits")
+QUIET_COMMANDS = ("/sessiz", "/quiet")  # no calls until the morning (companion.mute); "/sessiz 3": 3 hours
+QUIET_OFF = ("kapat", "off", "aç", "ac", "bitir", "stop")
+
+
+def quiet_command(text):
+    """/sessiz [hours | kapat]: ("on", hours or None) / ("off", None); None when it isn't the command."""
+    words = text.lower().split()
+    if not words or words[0] not in QUIET_COMMANDS:
+        return None
+    if len(words) > 1 and words[1] in QUIET_OFF:
+        return "off", None
+    if len(words) > 1:
+        try:
+            hours = float(words[1].replace(",", "."))
+            if 0 < hours <= 48:
+                return "on", hours
+        except ValueError:
+            pass
+    return "on", None
 CHAT_IDLE_RESET_SECONDS = 60 * 60
 CONFIRM_TIMEOUT_SECONDS = 10 * 60
 ERROR_BACKOFF_SECONDS = 15
@@ -124,7 +145,7 @@ def _read_inbox(inbox, seen, deliver=True):
             confirm_id, _, answer = str(entry["button"]).partition(":")
             pending = _pending_confirms.get(confirm_id)
             if pending:
-                pending["ok"] = answer == "yes"
+                pending["ok"] = "always" if answer == "always" else answer == "yes"
                 pending["answered"] = True  # the router already took the buttons off
                 pending["event"].set()
         elif entry.get("text") or entry.get("voice"):
@@ -330,6 +351,18 @@ def _handle(comm, backend, text):
         reply = calls.call_owner("You asked me to call from Telegram. I'm here.")
     elif text.lower() in CREDIT_COMMANDS:
         reply = ai_assistant.credits_text(LANGUAGE)
+    elif text.lower().split()[:1] in (["/onaylar"], ["/approvals"]):
+        words = text.split()
+        reply = (always_yes.forget(words[2]) if len(words) >= 3 and words[1].lower() in ("sil", "remove", "delete")
+                 else always_yes.listing())
+    elif quiet_command(text):
+        action, hours = quiet_command(text)
+        if action == "off":
+            companion.unmute()
+            reply = i18n.get(LANGUAGE, "quiet_off")
+        else:
+            until = companion.mute(hours)
+            reply = i18n.get(LANGUAGE, "quiet_on", until=f"{until:%H:%M}")
     elif text.lower().startswith(CLAUDE_PREFIX) and text[len(CLAUDE_PREFIX):][:1] in ("", " ", "\n"):
         reply = _ask_claude_code(backend, text[len(CLAUDE_PREFIX):].strip())
         label = "Claude Code"
@@ -374,6 +407,9 @@ def _confirm(comm, backend, key, **kwargs):
         {"text": i18n.get(LANGUAGE, "confirm_yes"), "callback_data": f"{comm.HANNAH}:{confirm_id}:yes"},
         {"text": i18n.get(LANGUAGE, "confirm_no"), "callback_data": f"{comm.HANNAH}:{confirm_id}:no"},
     ]]
+    if kwargs.get("_always"):  # always_yes: this kind of step at this place may stop being asked
+        buttons[0].append({"text": i18n.get(LANGUAGE, "confirm_always"),
+                           "callback_data": f"{comm.HANNAH}:{confirm_id}:always"})
     try:
         _send(backend, "🔐 " + i18n.render(LANGUAGE, key, **kwargs), buttons)
         pending["event"].wait(CONFIRM_TIMEOUT_SECONDS)

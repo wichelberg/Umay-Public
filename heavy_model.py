@@ -153,6 +153,17 @@ def _log(purpose, seconds, result, note=""):
         pass
 
 
+LOCAL_THINK_BUDGET = 256   # tokens of thinking for a local plan / fix / check (Inkling 2 Mini, 2026-11-22)
+
+
+def local_think_budget():
+    """UMAY_HEAVY_THINK_BUDGET, else LOCAL_THINK_BUDGET (used only when the big model thinks: llama_server.think_field)."""
+    try:
+        return max(16, int(os.environ.get("UMAY_HEAVY_THINK_BUDGET", "").strip() or LOCAL_THINK_BUDGET))
+    except ValueError:
+        return LOCAL_THINK_BUDGET
+
+
 def _ask_local(prompt, purpose, schema, system):
     """The local big model's answer (structured with `schema`, else text), or None when it can't give one. It counts
     toward the call budget, goes into heavy_model.log marked local and is part of answering the owner. No scrub:
@@ -168,10 +179,11 @@ def _ask_local(prompt, purpose, schema, system):
             if prefix:
                 server.ensure()                     # a stopped server starts first: there is a slot to restore into
                 server.restore_prefix(prefix)
+            think = {} if own else {"think": local_think_budget()}   # a plan, fix or check may think longer than a reply
             if schema is not None:
-                answer = server.ask_json(prompt, schema, system=system, timeout=TIMEOUT_S * (1.25 if own else 3))
+                answer = server.ask_json(prompt, schema, system=system, timeout=TIMEOUT_S * (1.25 if own else 3), **think)
             else:
-                answer = server.ask_text(prompt, system=system, timeout=TIMEOUT_S * 3) or None
+                answer = server.ask_text(prompt, system=system, timeout=TIMEOUT_S * 3, **think) or None
     except (requests.RequestException, ValueError, KeyError, IndexError) as e:
         _log(purpose, time.monotonic() - started, {}, f"LOCAL FAILED {type(e).__name__}: {e}"[:200])
         return None
@@ -181,17 +193,27 @@ def _ask_local(prompt, purpose, schema, system):
     return answer
 
 
-def ask(prompt, purpose, schema=None, image=None, system=SYSTEM, local=True):
+def ask(prompt, purpose, schema=None, image=None, system=SYSTEM, local=True, cloud=True):
     """One question to the heavy model. `image`: JPEG bytes it should look at (it reads them from a file named
     in the prompt's `{image}`). Returns the structured answer (with `schema`) or the text; None when there is
-    no heavy model, the request's budget is used up, or the call fails."""
+    no heavy model, the request's budget is used up, or the call fails. cloud=False: the local model or nothing
+    (task_plan.make for a request about mail: the owner, 2026-11-21, "only gpt-oss sees my mail")."""
     if local and is_local(purpose, image) and calls_used() < max_calls():
         answer = _ask_local(prompt, purpose, schema, system)
         if answer is not None:
             return answer
         # the local model didn't answer (a game, it won't start): the heavy model does, as before
+    if not cloud:
+        return None
     chosen = setting()
     if chosen is None or calls_used() >= max_calls():
+        return None
+    # Mail text was shown a while ago: none of it may reach the cloud (the owner, 2026-11-21). Only text questions
+    # carry it (plan, fix, a check without a screenshot); a screenshot's aim or description goes as before (the
+    # owner's rule for screenshots), else every new mail would stop clicks by name for PRIVATE_MINUTES.
+    import gmail_tools
+    if image is None and gmail_tools.private_recent():
+        _log(purpose, 0.0, {}, f"not sent to the cloud model: mail was read in the last {gmail_tools.PRIVATE_MINUTES} min")
         return None
     exe = claude_bridge._claude_exe()
     if not exe:

@@ -12,7 +12,13 @@ voice_guard in a game) makes `ensure` refuse, so nothing mid-game can start it a
 
 .env: UMAY_LLAMA_EXE (llama-server.exe), UMAY_LLAMA_MODEL (the .gguf), UMAY_LLAMA_PORT (52627),
 UMAY_LLAMA_ARGS (DEFAULT_ARGS: where the experts go, MTP, the host prompt cache), UMAY_LLAMA_CONTEXT (24576: the
-planner's prompt, the 71 tools, is ~13k tokens). No paths in the code: the repo is public.
+planner's prompt, the 71 tools, is ~13k tokens), UMAY_LLAMA_THINK_BUDGET (empty: thinking off; a number: the model's
+default thinking budget), UMAY_LLAMA_VRAM_MB (what a start takes, before the first one measures it). No paths in the
+code: the repo is public.
+
+Since 2026-11-22 the owner's model is Inkling 2 Mini Uncensored (IQ3_S, its looped layers on the card, llama.cpp b12623),
+kept up all the time (UMAY_LOCAL_IDLE_MINUTES=0) and stopped only for a game; the plan in the project memory note
+`inkling-2-mini-2026-11-22`.
 """
 import hashlib
 import json
@@ -37,7 +43,9 @@ DEFAULT_ARGS = "-cmoe --spec-type draft-mtp --spec-draft-n-max 3 --cache-ram 204
 
 hold = {"on": False}          # a game has the machine: ensure() refuses
 _lock = threading.RLock()
-_state = {"pid": 0, "vram_mb": 0.0, "inflight": 0}
+_state = {"pid": 0, "vram_mb": 0.0, "inflight": 0, "last": 0.0, "starting": False, "last_vram_mb": 0.0}
+BUSY_SECONDS = 5              # like local_llm: the GPU load right after a reply is still partly ours
+VRAM_GUESS_MB = 6900          # Inkling 2 Mini IQ3_S as the owner runs it (6.81 GB measured 2026-11-22), before a first start
 
 
 def _env(name, default=""):
@@ -90,9 +98,25 @@ def slots_dir():
     return _home() / "slots"
 
 
+def thinking():
+    """The thinking flags. UMAY_LLAMA_THINK_BUDGET empty: thinking off (the 35B). A number N: effort none + an N-token
+    budget, for Inkling 2 Mini (2026-11-22): it always thinks, and thinking off (`--reasoning off` or a budget of 0) made it
+    write empty thinking blocks until the token cap. A request can ask for its own budget (`think` of ask_text/ask_json,
+    `thinking_budget_tokens` in a body: measured per request, 16 -> 68 characters of thinking, 512 -> 1,440)."""
+    budget = _env("UMAY_LLAMA_THINK_BUDGET")
+    if not budget.isdigit() or int(budget) == 0:
+        return ["--reasoning", "off"]
+    return ["--reasoning-effort", "none", "--reasoning-budget", budget]
+
+
+def thinks():
+    """The model thinks (UMAY_LLAMA_THINK_BUDGET is set): a request may then give its own budget."""
+    return thinking()[0] != "--reasoning"
+
+
 def command():
-    """The command line: the pinned part (thinking off, no auto-fit of placement, one slot, local only) plus UMAY_LLAMA_ARGS."""
-    return [str(exe()), "-m", str(model_path()), "-c", str(context()), "--fit", "off", "--reasoning", "off", "--jinja",
+    """The command line: the pinned part (thinking, no auto-fit of placement, one slot, local only) plus UMAY_LLAMA_ARGS."""
+    return [str(exe()), "-m", str(model_path()), "-c", str(context()), "--fit", "off", *thinking(), "--jinja",
             "--host", "127.0.0.1", "--port", str(port()), "-ngl", "99", "-np", "1", "--alias", SERVED_NAME,
             *(["--slot-save-path", str(slots_dir())] if slots_on() else []),
             *shlex.split(_env("UMAY_LLAMA_ARGS", DEFAULT_ARGS), posix=False)]
@@ -168,6 +192,29 @@ def vram_mb():
     return _state["vram_mb"] if _alive() else 0.0
 
 
+def expected_vram_mb():
+    """What a start will take: the last start's measure, else UMAY_LLAMA_VRAM_MB, else VRAM_GUESS_MB. voice_guard asks
+    room for this before it loads the model ahead: with Ollama's 4 GB guess a game still holding 3 GB looked like room, the
+    7.2 GB model came back and the card was full again (the always-on Inkling, 2026-11-22)."""
+    if _state["last_vram_mb"] > 1:
+        return _state["last_vram_mb"]
+    try:
+        return float(_env("UMAY_LLAMA_VRAM_MB", str(VRAM_GUESS_MB)))
+    except ValueError:
+        return float(VRAM_GUESS_MB)
+
+
+def starting():
+    """ensure() is bringing the server up: the VRAM it is filling is ours already (voice_guard)."""
+    return _state["starting"]
+
+
+def busy():
+    """A request is in flight or ended BUSY_SECONDS ago, or it is starting: the GPU's load is ours (voice_guard). Every
+    caller already marks local_llm.working too; this one also sees a request that doesn't."""
+    return _state["inflight"] > 0 or _state["starting"] or time.monotonic() - _state["last"] < BUSY_SECONDS
+
+
 def _gpu_used_mb():
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -238,38 +285,49 @@ def ensure():
         if not available():
             raise requests.ConnectionError("llama-server.exe or its model isn't where the settings say")
         stop(force=True)
-        before = _gpu_used_mb()
-        home = _home()
-        home.mkdir(parents=True, exist_ok=True)
-        if slots_on():
-            slots_dir().mkdir(parents=True, exist_ok=True)
+        _state["starting"] = True
         try:
-            with open(home / "llama_server.log", "ab") as log:    # the child keeps its own copy of the handle
-                # its own lines carry only the seconds since it started: this line says when that was
-                log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} llama-server starting, RAM cap {ram_cap_gb():g} GB, "
-                          f"args: {_env('UMAY_LLAMA_ARGS', DEFAULT_ARGS)}\n".encode("utf-8"))
-                log.flush()
-                process = subprocess.Popen(
-                    command(), cwd=str(exe().parent), stdout=log, stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except OSError as e:
-            raise requests.ConnectionError(f"llama-server didn't start: {e}") from None
-        _state["pid"] = process.pid
-        deadline = time.monotonic() + START_SECONDS
-        while time.monotonic() < deadline and process.poll() is None:
-            if hold["on"]:
-                break
-            if answers():
-                after = _gpu_used_mb()
-                # never 0 while it runs: voice_guard takes 0 for "not loaded" and would try to load it again
-                _state["vram_mb"] = max(1.0, after - before) if before is not None and after is not None else 1.0
-                if ram_cap_gb():
-                    cap_working_set(process.pid, ram_cap_gb())
-                _save()
-                return
-            time.sleep(0.5)
-        stop(force=True)
-        raise requests.ConnectionError("llama-server didn't answer")
+            _start()
+        finally:
+            _state["starting"] = False
+
+
+def _start():
+    """ensure()'s start of a new server (under the lock, `starting` set)."""
+    before = _gpu_used_mb()
+    home = _home()
+    home.mkdir(parents=True, exist_ok=True)
+    if slots_on():
+        slots_dir().mkdir(parents=True, exist_ok=True)
+    try:
+        with open(home / "llama_server.log", "ab") as log:    # the child keeps its own copy of the handle
+            # its own lines carry only the seconds since it started: this line says when that was
+            log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} llama-server starting, RAM cap {ram_cap_gb():g} GB, "
+                      f"args: {_env('UMAY_LLAMA_ARGS', DEFAULT_ARGS)}\n".encode("utf-8"))
+            log.flush()
+            process = subprocess.Popen(
+                command(), cwd=str(exe().parent), stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        raise requests.ConnectionError(f"llama-server didn't start: {e}") from None
+    _state["pid"] = process.pid
+    deadline = time.monotonic() + START_SECONDS
+    while time.monotonic() < deadline and process.poll() is None:
+        if hold["on"]:
+            break
+        if answers():
+            after = _gpu_used_mb()
+            # never 0 while it runs: voice_guard takes 0 for "not loaded" and would try to load it again
+            _state["vram_mb"] = max(1.0, after - before) if before is not None and after is not None else 1.0
+            if _state["vram_mb"] > 1:
+                _state["last_vram_mb"] = _state["vram_mb"]
+            if ram_cap_gb():
+                cap_working_set(process.pid, ram_cap_gb())
+            _save()
+            return
+        time.sleep(0.5)
+    stop(force=True)
+    raise requests.ConnectionError("llama-server didn't answer")
 
 
 def ram_cap_gb():
@@ -377,22 +435,31 @@ def post_chat(body, timeout=300):
     finally:
         with _lock:
             _state["inflight"] -= 1
+            _state["last"] = time.monotonic()
+
+
+def think_field(budget):
+    """The body field for a request's own thinking budget ({} when the model doesn't think or none is given)."""
+    return {"thinking_budget_tokens": int(budget)} if budget is not None and thinks() else {}
 
 
 def _messages(prompt, system):
     return ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
 
 
-def ask_text(prompt, system="", max_tokens=1500, timeout=300, temperature=0.2):
-    """A plain answer (no tools). Raises requests' errors / ValueError when the server doesn't give one."""
-    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": temperature}, timeout)
+def ask_text(prompt, system="", max_tokens=1500, timeout=300, temperature=0.2, think=None):
+    """A plain answer (no tools). `think`: this request's thinking budget (the server's when None). Raises requests'
+    errors / ValueError when the server doesn't give one."""
+    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": temperature,
+                   **think_field(think)}, timeout)
     r.raise_for_status()
     return (r.json()["choices"][0]["message"].get("content") or "").strip()
 
 
-def ask_json(prompt, schema, system="", max_tokens=3000, timeout=300):
-    """An answer that fits `schema` (the server enforces it, enums included), as a dict. Raises when it doesn't come."""
-    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": 0,
+def ask_json(prompt, schema, system="", max_tokens=3000, timeout=300, think=None):
+    """An answer that fits `schema` (the server enforces it, enums included), as a dict. `think`: this request's thinking
+    budget. Raises when it doesn't come."""
+    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": 0, **think_field(think),
                    "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                   timeout)
     r.raise_for_status()

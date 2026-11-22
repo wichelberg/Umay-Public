@@ -140,7 +140,11 @@ def parse(text):
 
 
 def asked(text):
-    """The alarm the owner plainly sets, for ai_assistant's shortcut; None otherwise."""
+    """The alarm the owner plainly sets, for ai_assistant's shortcut; None otherwise. A sentence with a web address is
+    a shop page's price (page_watch), not a market: "tell me if it drops below 200 https://..." became an alarm on a
+    market called "it" (2026-11-21)."""
+    if re.search(r"https?://|www\.", text or "", re.IGNORECASE):
+        return None
     return parse(text)
 
 

@@ -103,7 +103,11 @@ def ask(question):
                     continue
                 if not voice.hears():
                     voice.local_stt.start()
-                answer = parse(voice.local_stt.transcribe(wav))
+                heard = voice.local_stt.transcribe(wav)
+                import always_yes  # "always" / "her zaman" / "bir daha sorma": a yes that pc_tools may keep
+                if always_yes.is_always(heard) and parse(heard) is not False:
+                    return "always"
+                answer = parse(heard)
                 if answer is not None:
                     return answer
             return False

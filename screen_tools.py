@@ -153,6 +153,25 @@ def _shots(rects, zoomed=False, mark=None):
     return out
 
 
+def grab(rect):
+    """That part of the screen (physical px) as a PIL image at full size, cut the way _shots cuts it (the virtual
+    screen's origin can be negative with a monitor on the left). screen_ocr reads it."""
+    with physical_px():
+        origin = _user32.GetSystemMetrics(SM_XVIRTUALSCREEN), _user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    l, t, r, b = rect
+    return ImageGrab.grab(all_screens=True).convert("RGB").crop((l - origin[0], t - origin[1], r - origin[0], b - origin[1]))
+
+
+def latest_rect():
+    """The latest screenshot's part of the screen (physical px) when it was one image, else None."""
+    return _view["rect"] if _view["count"] == 1 and _view["rect"] else None
+
+
+def active_rect():
+    """The monitor with the window in front (physical px)."""
+    return _front_and_active()[2]
+
+
 def _front_and_active():
     with physical_px():
         screens = monitors()

@@ -32,6 +32,7 @@ import face
 import heavy_model
 import hud
 import input_tools
+import llama_server
 import local_llm
 import local_search
 import mail_tools
@@ -44,8 +45,15 @@ import media_tools
 import news_follow
 import pc_tools
 import pdf_study
+import clipboard_tools
+import doc_search
+import flight_finder
+import gmail_tools
+import page_watch
 import price_alerts
+import screen_ocr
 import reminder_tools
+import transfer_watch
 import research
 import router
 import screen_tools
@@ -435,7 +443,8 @@ TOOLS = [
 ] + (pc_tools.TOOLS + browser_tools.TOOLS + system_tools.TOOLS + steam_tools.TOOLS
      + screen_tools.TOOLS + input_tools.TOOLS + eyes.TOOLS + face.TOOLS + claude_terminal.TOOLS + calls.TOOLS + media_tools.TOOLS + spotify_tools.TOOLS + reminder_tools.TOOLS + calendar_tools.TOOLS + whatsapp_tools.TOOLS
      + web_control.TOOLS + web_find.TOOLS + sleep_mode.TOOLS + news_follow.TOOLS + markets_follow.TOOLS + market_outlook.TOOLS
-     + price_alerts.TOOLS
+     + price_alerts.TOOLS + transfer_watch.TOOLS + gmail_tools.TOOLS + page_watch.TOOLS + screen_ocr.TOOLS
+     + doc_search.TOOLS + clipboard_tools.TOOLS
      + day_plan.TOOLS + window_tools.TOOLS + mail_tools.TOOLS)
 
 TOOL_FUNCTIONS = {
@@ -465,18 +474,30 @@ TOOL_FUNCTIONS = {
     **markets_follow.TOOL_FUNCTIONS,
     **market_outlook.TOOL_FUNCTIONS,
     **price_alerts.TOOL_FUNCTIONS,
+    **transfer_watch.TOOL_FUNCTIONS,
+    **gmail_tools.TOOL_FUNCTIONS,
+    **page_watch.TOOL_FUNCTIONS,
+    **screen_ocr.TOOL_FUNCTIONS,
+    **doc_search.TOOL_FUNCTIONS,
+    **clipboard_tools.TOOL_FUNCTIONS,
     **day_plan.TOOL_FUNCTIONS,
 }
 
 
 # While these run the HUD's orb shows "researching"; while any other tool runs, "working".
 RESEARCH_TOOLS = {"web_search", "web_read_page", "search_youtube", "search_memory", "web_find_in_site",
-                  "web_browser_data"}
+                  "web_browser_data", "gmail_list", "gmail_read"}
 # Their results come from outside (web pages, search results, other people's messages): after one of them,
 # every confirm in that request carries a warning and every screen step asks (plan 20b, strict mode;
 # pc_tools.mark_untrusted). web_control's tools also mark it themselves, with the links they saw.
 UNTRUSTED_TOOLS = {"web_search", "web_read_page", "web_act", "web_tabs", "web_find_in_site", "web_browser_data",
-                   "search_youtube", "whatsapp_messages", "whatsapp_chats"}
+                   "search_youtube", "whatsapp_messages", "whatsapp_chats", "gmail_list", "gmail_read", "page_watch",
+                   "read_screen_text", "read_clipboard"}
+# What the planner may name (task_plan.make, _run_plan): every tool, the Gmail ones too (the owner, 2026-11-21: the
+# local gpt-oss sees them, Haiku never: make() gives the cloud planner a catalog without them, and never asks it for a
+# request about mail). A step's check and a failed step's fix may be the cloud model; after mail was shown
+# gmail_tools.private_recent() makes heavy_model refuse those text calls (the step is "not checked").
+PLAN_TOOLS = TOOLS
 
 
 def _ask_confirmation(key, **kwargs):
@@ -488,6 +509,8 @@ def _ask_confirmation(key, **kwargs):
     answer = voice_confirm.ask(question)
     if answer is not None:
         return answer
+    if isinstance(key, list) and "confirm_always_hint" in key:  # the box has only Yes / No: no "say always" there
+        question = i18n.render(_language, [k for k in key if k != "confirm_always_hint"], **kwargs)
     return chat_box.confirm(i18n.get(_language, "confirm_title"), question,
                             i18n.get(_language, "confirm_yes"), i18n.get(_language, "confirm_no"),
                             CONFIRM_TIMEOUT_SECONDS)
@@ -584,6 +607,43 @@ def _request_extras(mode):
     return {"reasoning_effort": "none"} if mode["local"] else {"usage": {"include": True}}
 
 
+ARGS_THINK_BUDGET = 16   # tokens: a tool's arguments need little thought (Inkling, 2026-11-22: ~12 s -> ~3 s a command)
+
+
+def _args_thinking(mode):
+    """The argument request's own thinking budget when the big local model thinks (UMAY_ARGS_THINK_BUDGET, else
+    ARGS_THINK_BUDGET); replies keep the server's (UMAY_LLAMA_THINK_BUDGET). 0 is not allowed: Inkling then loops."""
+    if not (mode["local"] and local_llm.llama()):
+        return {}
+    try:
+        budget = max(16, int(os.environ.get("UMAY_ARGS_THINK_BUDGET", "").strip() or ARGS_THINK_BUDGET))
+    except ValueError:
+        budget = ARGS_THINK_BUDGET
+    return llama_server.think_field(budget)
+
+
+SIMPLE_THINK_BUDGET = 48   # tokens: a reply to a request d3 calls one step (the owner's idea, 2026-11-22). Measured on the
+#                            fabrication set: 16 -> 75% at 5.5 s, 48 -> 81% at 7.4 s, 128 -> 80% at 11.0 s a reply
+_think = threading.local()   # .complex: this request is a plan (d3 said PLAN, _planned), set per request
+
+
+def _reply_thinking(mode):
+    """The owner's routing, 2026-11-22: d3 already says whether a request takes several steps (_needs_plan, asked on
+    every request of MIN_WORDS words: no extra wait). A simple one (or a short line) is answered with almost no thinking
+    (UMAY_SIMPLE_THINK_BUDGET, else SIMPLE_THINK_BUDGET: 7.4 s a reply instead of 11 at the same quality); a plan and its steps keep the server's
+    budget (UMAY_LLAMA_THINK_BUDGET). Only for the thinking big model; 0 is never sent (Inkling loops)."""
+    if not (mode["local"] and local_llm.llama()) or getattr(_think, "complex", False):
+        return {}
+    try:
+        budget = max(16, int(os.environ.get("UMAY_SIMPLE_THINK_BUDGET", "").strip() or SIMPLE_THINK_BUDGET))
+    except ValueError:
+        budget = SIMPLE_THINK_BUDGET
+    return llama_server.think_field(budget)
+
+
+NPU_DROPS = ("reasoning_effort", "thinking_budget_tokens")   # fields the NPU's server may refuse
+
+
 def _on_npu(mode):
     """A game has the GPU and the NPU serves a chat model (UMAY_NPU_CHAT): a picking mode's requests go there
     meanwhile. Weaker and slower (qwen3.5:4b: ~8 tokens a second), but it takes none of the game's VRAM. Only a
@@ -597,7 +657,7 @@ def _post(mode, body, timeout, background=False):
     if not mode["local"]:
         return requests.post(mode["url"], headers=_headers(mode), json=body, timeout=timeout)
     if _on_npu(mode):
-        return npu.post_chat({k: v for k, v in body.items() if k != "reasoning_effort"}, timeout=max(timeout, 180))
+        return npu.post_chat({k: v for k, v in body.items() if k not in NPU_DROPS}, timeout=max(timeout, 180))
     local_llm.ensure_model()
     with local_llm.working(background=background):
         # The first request after a game or a restart also loads the model (~5-10 s from disk).
@@ -692,7 +752,7 @@ def _openai_compat_request(mode, messages, tools=None):
         "messages": [{"role": "system", "content": _system_prompt(mode)}]
         + (_flat(sent, mode.get("sees", True)) if mode.get("picks") else sent),
         **({"tools": schemas} if schemas else {}),
-        **_request_extras(mode),
+        **_request_extras(mode), **_reply_thinking(mode),
     }, timeout=60)
     response.raise_for_status()
     data = response.json()
@@ -892,7 +952,10 @@ def _send_message(chat, user_text, source="other"):
     the images are shown to the model in a message right after the tool results."""
     messages = chat["messages"]
     messages.append({"role": "user", "content": user_text})
+    _think.complex = False  # simple until d3 calls it a plan (_planned): replies think briefly (_reply_thinking)
     pc_tools.new_request()  # strict mode (plan 20b) starts over: nothing untrusted read yet
+    if gmail_tools.private_recent():  # a conversation that saw mail keeps the cloud lock while it goes on
+        gmail_tools.mark_private()
     browser_tools.new_request(user_text)
     window_tools.new_request()
     look = eyes.command(user_text, max_words=6)
@@ -925,6 +988,22 @@ def _send_message(chat, user_text, source="other"):
     answer = price_alerts.shortcut(alarm) if alarm else None
     if answer is not None:  # "BTC 80 bini geçerse haber ver": the 4b model mixed up "80 bin" and the direction
         credit_log.note_tool("price_alert")
+        messages.append({"role": "assistant", "content": answer})
+        return answer
+    transfer = transfer_watch.asked(user_text)
+    if transfer is not None:  # "indirme bitince haber ver", "tell me when the RustDesk transfer is done"
+        answer = transfer_watch.shortcut(transfer)
+        credit_log.note_tool("watch_transfer")
+        messages.append({"role": "assistant", "content": answer})
+        return answer
+    if flight_finder.asked(user_text):  # "I want to fly to Rome after 16 March": a job, the list comes later
+        answer = flight_finder.start(user_text)
+        credit_log.note_tool("flight_finder")
+        messages.append({"role": "assistant", "content": answer})
+        return answer
+    if gmail_tools.asked(user_text):  # "maillerimi kontrol et": d3 named no tool for it
+        answer = gmail_tools.gmail_list()
+        credit_log.note_tool("gmail_list")
         messages.append({"role": "assistant", "content": answer})
         return answer
     # "add Apple to the markets", then "follow Nvidia in the news" (whose "unfollow X" needs no "news"): the same
@@ -1144,7 +1223,7 @@ def _arguments(mode, tool, request, before, done, run):
     body = {"model": mode["model"], "temperature": 0, "max_tokens": ARGS_TOKENS,
             "messages": [{"role": "system", "content": ARGS_SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "arguments", "schema": schema}},
-            **_request_extras(mode)}
+            **_request_extras(mode), **_args_thinking(mode)}
     response = _call_with_retry(lambda: _post(mode, body, timeout=60))
     response.raise_for_status()
     data = response.json()
@@ -1198,6 +1277,31 @@ def false_click(answer, done):
     return bool(_CLICK_CLAIMED.search(_CLICK_DENIED.sub("", answer or "")))
 
 
+# Typing, the same way (2026-11-21 22:54-22:57: "The word 'Continue' is now written in the chat box", "the field is
+# focused and ready": click had answered "take a screenshot first" and type_text "click the field first", four times,
+# and nothing was typed). A claim of typing counts only when a tool's answer says it typed; "focused / ready to type"
+# only when a click went through.
+_TYPE_DENIED = re.compile(r"(?:\b(?:not|never|no|nothing|couldn['’]?t|can['’]?t|cannot)\b|n['’]t\b)\s*(?:\w+\s+){0,3}"
+                          r"(?:typ|writ|wrote|enter|past|fill|focus)\w*", re.IGNORECASE)
+_TYPE_CLAIMED = re.compile(r"\b(?:typed|written|wrote|entered|pasted|filled(?: in)?|yazd[ıi]m|yaz[ıi]ld[ıi]|girdim)\b",
+                           re.IGNORECASE)
+_FOCUS_CLAIMED = re.compile(r"\b(?:focused|ready (?:to|for you to) type|ready for (?:typing|input))\b", re.IGNORECASE)
+_TYPE_DONE = re.compile(r"^(?:Typed|Wrote|Filled)\b", re.IGNORECASE)
+NOT_TYPED = ("\n(In this request nothing was typed: the tools' answers say why (read them). Say plainly what happened "
+             "and what you did not do. Never say you typed, wrote or focused anything.)")
+NOT_TYPED_ANSWER = "I couldn't type it, dear: nothing was typed in this request."
+
+
+def false_type(answer, done):
+    """The answer says it typed (or that a field is focused) while no tool's answer in `done` backs it."""
+    text = _TYPE_DENIED.sub("", answer or "")
+    typed = any(_TYPE_DONE.match(str(result).lstrip()) or "Typed into" in str(result)[:80] for _, _, result in done)
+    clicked = any(name == "click" and _CLICK_DONE.match(str(result).lstrip()) for name, _, result in done)
+    if _TYPE_CLAIMED.search(text) and not typed:
+        return True
+    return bool(_FOCUS_CLAIMED.search(text)) and not (clicked or typed)
+
+
 # The same for every other thing a talker says it did (2026-11-20: "open some articles in Opera GX" ran web_search
 # alone and the answer said "I have opened those articles"; "yes" then repeated it with no tool at all). A claim of
 # `verb` is true only when a tool of that kind ran in this request or just before it (the history's tool calls:
@@ -1212,6 +1316,8 @@ _CLAIMS = {
     "save": (r"saved|added|scheduled|created|noted|recorded|renamed|moved|copied",
              r"add_|set_|create|write|save|remind|alarm|calendar|plan|schedule|note|memory|folder|move|copy|rename"),
     "delete": (r"deleted|removed|cleared|cancel(?:l)?ed", r"delete|remove|clear|cancel"),
+    # "Done, dear." with no tool run at all (2026-11-21 23:45: d3 chose none for "click ... and write Continue")
+    "do": (r"(?:it['’]?s\s+|all\s+)?done|finished|completed|did it|yapt[ıi]m|hallettim|tamamd[ıi]r", r"."),
 }
 _CLAIM_AT = r"(?:\bI(?:'ve| have)?\s+(?:just\s+|now\s+|already\s+)?|\b(?:have|has)\s+been\s+|(?:^|[.!?]\s+|\n\s*))"
 _CLAIM_RES = {k: (re.compile(_CLAIM_AT + rf"(?:{w})\b", re.IGNORECASE | re.MULTILINE), re.compile(t, re.IGNORECASE),
@@ -1257,6 +1363,10 @@ def _say(mode, messages, run, extra="", done=None):
         if not extra.endswith(NOT_CLICKED):
             return _say(mode, messages, run, extra + NOT_CLICKED, done)
         content = NOT_CLICKED_ANSWER
+    elif done is not None and false_type(content, done):
+        if not extra.endswith(NOT_TYPED):
+            return _say(mode, messages, run, extra + NOT_TYPED, done)
+        content = NOT_TYPED_ANSWER
     elif done is not None and false_claim(content, done, messages[-CLAIM_HISTORY:]):
         if not extra.endswith(NOT_DONE_NOTE):
             return _say(mode, messages, run, extra + NOT_DONE_NOTE, done)
@@ -1391,10 +1501,13 @@ def _planned(chat, user_text, source, called, run):
         request = user_text
     else:
         return None
+    _think.complex = True   # a plan: its steps' replies keep the full thinking budget (_reply_thinking)
     hud.activity("think")
-    plan = task_plan.make(request, _recent_text(chat), TOOLS, f"{datetime.now():%Y-%m-%d %A %H:%M}")
+    plan = task_plan.make(request, _recent_text(chat), PLAN_TOOLS, f"{datetime.now():%Y-%m-%d %A %H:%M}")
     if plan is None:
         task_plan.note("no plan", request=request)
+        if task_plan.planner_failed():  # the local planner failed and no cloud planner steps in: the owner is told
+            return i18n.get(_language, "plan_model_down")
         return None
     task_plan.note("plan", request=request, source=source, steps=plan["steps"], ask_user=plan["ask_user"])
     if plan["ask_user"]:
@@ -1426,12 +1539,12 @@ def _run_plan(request, steps, called, run):
     is then checked (_checked): the 4b's "done" isn't enough. A step that fails or doesn't pass gets one new attempt
     written by the heavy model; if that fails too, or it gives up, the plan stops there."""
     mode = MODES["umay"]
-    names = [t["function"]["name"] for t in TOOLS]
+    names = [t["function"]["name"] for t in PLAN_TOOLS]
     results, retried, answer, unchecked = [], set(), "", 0
     i = 0
     while i < len(steps):
         allowed = task_plan.step_tools(steps[i], names, last=i == len(steps) - 1)
-        tools = [t for t in TOOLS if t["function"]["name"] in allowed]
+        tools = [t for t in PLAN_TOOLS if t["function"]["name"] in allowed]
         messages = [{"role": "user", "content": task_plan.step_prompt(request, steps, i, results)}]
         before = len(called)
         answer = _tool_loop(mode, messages, STEP_ROUNDS, called, run, tools)

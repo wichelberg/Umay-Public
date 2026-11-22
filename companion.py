@@ -16,6 +16,9 @@ herself. How she reaches the owner depends on the room and on them (route()):
   (CRASH_STEPS); news and markets not in quiet hours, at most CALLS_A_DAY each. The other important ones go to
   Telegram only, the rest is dropped: nothing shows on the PC while they are away, nor is it told again when they are
   back (the owner, 2026-11-04).
+- Watchers (kind "watch", watch_alerts.py, 2026-11-21): an urgent one is a call when away at night too; a missed
+  call is tried again after RETRY_MINUTES, then it goes to Telegram. /sessiz on Telegram (mute()) turns every call
+  of hers into a Telegram message until the quiet hours end.
 
 The day's opening: the first time the owner is at the PC between MORNING_FROM and MORNING_UNTIL, the camera
 looks (face.py: the owner's face once it is learned, any face before); seen, she greets them (good morning /
@@ -83,6 +86,8 @@ LOW_BATTERY, CRITICAL_BATTERY = 20, 10
 MOVES = {"index": 2.0, "fx": 1.5, "stock": 5.0, "crypto": 5.0, "commodity": 2.5}
 CRASH_STEPS = 3
 CALLS_A_DAY = {"news": 2, "markets": 2, "plan": 2}
+RETRY_MINUTES = 5          # a watcher's urgent event (watch_alerts.py): a missed call is tried once more after this
+MUTE_FILE = "mute.json"    # /sessiz on Telegram: until when she doesn't call (calls go to Telegram)
 DEFAULTS = {"UMAY_AWAY_MINUTES": "5", "UMAY_QUIET_HOURS": "23-08", "UMAY_NOISY_LEVEL": "0.004",
             "UMAY_NEWS_SCORE": "9", "UMAY_NEWS_CALL_SCORE": "10", "UMAY_NEWS_GATE": "0.85", "UMAY_NEWS_CALL_GATE": "0.95",
             "UMAY_NEWS_PER_DAY": "0", "UMAY_NEWS_GAP_MINUTES": "0",
@@ -141,6 +146,14 @@ def quiet_hours(hour, spec):
         return False
     start, end = int(m.group(1)) % 24, int(m.group(2)) % 24
     return start <= hour < end if start <= end else hour >= start or hour < end
+
+
+def morning_after(now, spec):
+    """The end of the quiet hours ("23-08" -> 08:00) after `now`, as a datetime; a bad spec: 08:00."""
+    m = re.fullmatch(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*", spec or "")
+    hour = int(m.group(2)) % 24 if m else 8
+    at = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return at if at > now else at + timedelta(days=1)
 
 
 def route(level, kind, s):
@@ -416,7 +429,7 @@ class Companion:
                 return
             text = self._words(facts, "you are calling them on the phone because it can't wait; say why",
                                "Then ask if they want to talk about it.")
-            self._call(text, facts)
+            self._call(text, facts, retry=kind == "watch")
             return
         if way == "write":
             _log(f"writing, not speaking: {why_written(s)}")
@@ -437,12 +450,40 @@ class Companion:
         self._save()
         return True
 
-    def _call(self, text, facts, hint=""):
-        answer = self.d["call"](text, hint) if hint else self.d["call"](text)
+    def _call(self, text, facts, hint="", retry=False, tries=1):
+        """A WhatsApp call about `facts`; True if it started. /sessiz (muted()): Telegram instead. retry (a
+        watcher's event): a missed call is tried once more after RETRY_MINUTES, then it goes to Telegram."""
+        until = muted()
+        if until:
+            self.d["notify"](f"Umay: {facts}\n(/sessiz until {until:%H:%M}: I didn't call)")
+            _log(f"muted until {until:%Y-%m-%d %H:%M}: not calling, to Telegram: {facts}")
+            return False
+        if retry:
+            answer = self.d["call"](text, hint, on_end=lambda answered: self._missed(answered, text, facts, hint, tries))
+        else:
+            answer = self.d["call"](text, hint) if hint else self.d["call"](text)
         _log(f"call: {text!r} -> {answer}")
         if not answer.startswith("Calling"):  # no number, a game, already in a call: Telegram at least
             self.d["notify"](f"Umay: {facts}\n({answer})")
         return answer.startswith("Calling")
+
+    def _missed(self, answered, text, facts, hint, tries, wait=None):
+        """After a watcher's call (on its own thread, calls.call_owner's on_end): not answered the first time, one
+        more call after RETRY_MINUTES while still away; the owner back: it is told at the PC; the second missed:
+        Telegram."""
+        if answered:
+            return
+        if tries >= 2:
+            self.d["notify"](f"Umay: {facts}\n(I called twice, no answer)")
+            _log(f"second call not answered, to Telegram: {facts}")
+            return
+        _log(f"call not answered: trying again in {RETRY_MINUTES} min")
+        time.sleep(RETRY_MINUTES * 60 if wait is None else wait)
+        if self._situation()["away"]:
+            self._call(text, facts, hint, retry=True, tries=tries + 1)
+        else:  # back at the PC: said there the usual way (not a call any more)
+            for line in facts.splitlines():
+                self.tell(line.removeprefix("- "), "urgent", "watch_back")
 
     def _say(self, facts, way, level, ending="You may end with a question of a few words, if one fits.", hint="",
              on_click=None):
@@ -852,6 +893,33 @@ def tell(fact, level="notable", kind="other", on_click=None):
 
 def away_seconds():
     return _setting("UMAY_AWAY_MINUTES") * 60
+
+
+def muted(now=None):
+    """Until when /sessiz keeps her from calling (a datetime), else None."""
+    try:
+        data = json.loads((_home() / MUTE_FILE).read_text(encoding="utf-8"))
+        until = datetime.fromisoformat(data["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return until if until > (now or datetime.now()) else None
+
+
+def mute(hours=None, now=None):
+    """/sessiz: no calls (Telegram instead) for `hours`, or until the quiet hours end (the morning). The datetime."""
+    now = now or datetime.now()
+    until = now + timedelta(hours=hours) if hours else morning_after(now, _setting("UMAY_QUIET_HOURS", str))
+    (_home() / MUTE_FILE).write_text(json.dumps({"until": until.isoformat(timespec="minutes")}), encoding="utf-8")
+    _log(f"muted until {until:%Y-%m-%d %H:%M}")
+    return until
+
+
+def unmute():
+    try:
+        (_home() / MUTE_FILE).unlink()
+    except OSError:
+        pass
+    _log("unmuted")
 
 
 def reminder_rang(name):

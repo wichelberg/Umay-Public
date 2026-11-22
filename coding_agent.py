@@ -154,6 +154,8 @@ class Agent:
                     continue
                 action = json.loads(text[text.index("{"):text.rindex("}") + 1])
             except requests.RequestException as e:
+                if coding_server.in_game():      # the shared big model went for a game: say it plainly
+                    return coding_server.GAME_STOPPED
                 return f"The coding model stopped answering ({type(e).__name__}); the task is unfinished."
             except (ValueError, KeyError, IndexError):
                 unreadable += 1

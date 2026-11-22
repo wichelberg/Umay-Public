@@ -286,10 +286,12 @@ def start_beta(wait=60):
     return True
 
 
-def call_owner(reason="", hint=""):
+def call_owner(reason="", hint="", on_end=None):
     """Calls the owner (a voice call from Umay's WhatsApp); returns what to tell the user. The call runs in the
     background. WhatsApp Beta is opened if it isn't running, and closed again after the call. `hint` goes to
-    the model with the owner's first answer (voice_session.Session.say)."""
+    the model with the owner's first answer (voice_session.Session.say). on_end(answered): called on a thread of
+    its own once the call is over (False: not answered, hung up, or it failed), only when the call started here
+    (companion's second try for a watcher's event, 2026-11-21)."""
     if not number():
         return "I can't call you yet: UMAY_CALL_NUMBER (your WhatsApp number) isn't set."
     if _state["deps"] is None:
@@ -300,12 +302,12 @@ def call_owner(reason="", hint=""):
         if _state["busy"]:
             return "I'm already on a call with you."
         _state["busy"] = True
-    threading.Thread(target=_dial, args=(reason, hint), daemon=True).start()
+    threading.Thread(target=_dial, args=(reason, hint, on_end), daemon=True).start()
     return "Calling you on WhatsApp now."
 
 
-def _dial(reason, hint=""):
-    opened = False
+def _dial(reason, hint="", on_end=None):
+    opened = answered = False
     try:
         _log(f"calling ({reason})")
         ui = _Uia()
@@ -334,6 +336,7 @@ def _dial(reason, hint=""):
             _log("not answered")
             return  # not answered (or hung up)
         _log("answered")
+        answered = True
         _talk(ui, window, reason or "You asked me to call. I'm here.", hint)
         _log("ended")
     except Exception as e:
@@ -347,6 +350,8 @@ def _dial(reason, hint=""):
         except Exception as e:
             _log(f"couldn't minimize WhatsApp Beta ({e!r})")
         _state["busy"] = False
+        if on_end is not None:
+            threading.Thread(target=on_end, args=(answered,), daemon=True).start()
 
 
 def _use_devices():

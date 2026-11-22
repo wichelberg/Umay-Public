@@ -193,7 +193,9 @@ def open_window(via="other"):
         _s["notice"] = notice
         if folder is not None and not _s["folder"]:
             _s["folder"] = str(folder)
-    if not _llama_ok():
+    if coding_server.in_game():
+        _s["notice"] = coding_server.GAME_REFUSAL
+    elif not _llama_ok():
         _s["notice"] = "The coding model is not set up (UMAY_CODING_MODEL / UMAY_CODING_EXE): nothing can be written."
     else:   # start its server and read the prompt start now, so the first task does not wait for it
         coding_server.warm(prime=coding_agent.prime, done=publish)
@@ -285,6 +287,8 @@ def submit(text, voice=False):
             return "The last task is waiting for your tick or cross."
         if not _s["folder"]:
             return "Pick a folder first."
+        if coding_server.in_game():    # the owner, 2026-11-22: no coding in a game, the model is off
+            return coding_server.GAME_REFUSAL
         if not _llama_ok():
             return "The coding model is not set up (UMAY_CODING_MODEL / UMAY_CODING_EXE)."
         problem = cw.why_closed(_s["folder"])

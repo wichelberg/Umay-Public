@@ -41,6 +41,12 @@ import npu
 import pc_tools
 import planner_server
 import price_alerts
+import transfer_watch
+import notify_watch
+import gmail_tools
+import page_watch
+import watch_alerts
+import doc_search
 import router
 import system_tools
 import telegram_listener
@@ -279,6 +285,12 @@ def main():
                         news=hud_feeds.watch_list)
     _start_companion()
     price_alerts.start(_price_alarm)
+    transfer_watch.start()  # RustDesk transfers that end: told (watch_alerts), a call when away
+    notify_watch.start()  # Windows toasts while away (not WhatsApp / Phone Link): judged, a call if important
+    gmail_tools.start()  # the personal Gmail's new mail (once UMAY_GMAIL_* is set): judged the same way
+    page_watch.start()  # watched pages: a price under the owner's limit, back in stock, a new app version, a change
+    watch_alerts.start()  # what was "notable" while the owner was away: one short digest when they are back
+    doc_search.start()  # the documents' index, built while the owner is away (search_documents)
 
     root = tk.Tk()
     root.withdraw()

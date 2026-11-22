@@ -25,8 +25,11 @@ from pathlib import Path
 
 from send2trash import send2trash
 
+import paths
+
 MAX_LIST_ENTRIES = 200
 MAX_SEARCH_RESULTS = 50
+SEARCH_SECONDS = 20
 MAX_READ_BYTES = 1_000_000
 MAX_READ_CHARS = 50_000
 APP_CACHE_SECONDS = 600
@@ -68,6 +71,18 @@ def channel(confirm, notify, photo=None):
         _local.confirm = _local.notify = _local.photo = None
 
 
+def always_yes(confirm):
+    """Marks a confirm handler that says yes without asking anybody (sleep mode's shutdown): auto_yes() sees it."""
+    confirm.auto_yes = True
+    return confirm
+
+
+def auto_yes():
+    """True when this thread's confirm answers yes by itself: what needs the owner's own eyes (a mail's text before
+    it is sent) must refuse then."""
+    return bool(getattr(getattr(_local, "confirm", None), "auto_yes", False))
+
+
 def current_photo_sender():
     """photo(jpeg_bytes, caption) for this thread's channel, or None (Umay's PC window)."""
     return getattr(_local, "photo", None)
@@ -101,11 +116,27 @@ def untrusted():
 
 
 def confirm(key, **kwargs):
+    """Asks the owner (the thread's channel). An earlier "always" for this kind of step at this place (always_yes,
+    the owner's choice 2026-11-21) answers yes without asking; where "always" may be given, the question says so and
+    an "always" answer is kept. Never after something untrusted was read in the request."""
+    import always_yes
+    if always_yes.allowed(key, kwargs):
+        return True
     handler = getattr(_local, "confirm", None) or confirm_handler
+    offer = always_yes.offered(key, kwargs)
+    asked = key
+    if offer:
+        asked = [key, "confirm_always_hint"]
+        kwargs = dict(kwargs, _always=True)
     if untrusted():
-        keys = [key] if isinstance(key, str) else list(key)
-        key = ["confirm_untrusted_note"] + keys
-    return handler(key, **kwargs)
+        keys = [asked] if isinstance(asked, str) else list(asked)
+        asked = ["confirm_untrusted_note"] + keys
+    answer = handler(asked, **kwargs)
+    if answer == "always":
+        if offer:
+            always_yes.remember(key, kwargs)
+        return True
+    return answer
 
 
 def current_notifier():
@@ -131,20 +162,77 @@ class ToolError(Exception):
     pass
 
 
+def _closed_dirs():
+    """Folders Umay never reads or changes in the wide mode (the owner, 2026-11-21: "everything but Windows'
+    folders"; AppData is closed too: browser cookies and saved passwords, tokens and keys live there)."""
+    env = os.environ
+    dirs = [env.get("SystemRoot", r"C:\Windows"), env.get("ProgramFiles", r"C:\Program Files"),
+            env.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), env.get("ProgramData", r"C:\ProgramData"),
+            str(Path.home() / "AppData"), r"C:\$Recycle.Bin", r"C:\System Volume Information", r"C:\Recovery",
+            str(paths.app_dir())]  # Umay's own folder (Apps\Umay: its .env, its exe; the project folder from source)
+    return [Path(d).resolve() for d in dirs if d]
+
+
+WIDE = not os.environ.get("UMAY_ALLOWED_DIRS", "").strip()  # set: only those folders, as before 2026-11-21
+CLOSED_DIRS = _closed_dirs()
+KEEP_WHOLE = {Path.home().resolve(), *(d for d in ALLOWED_DIRS)}  # never deleted or moved as a whole
+
+
+def _secret(p):
+    name = p.name.lower()
+    return (any(fnmatch.fnmatch(name, pattern) for pattern in SECRET_NAMES)
+            or any(part.lower() in SECRET_FOLDERS for part in p.parts))
+
+
+ANY_DRIVE_CLOSED = {"$recycle.bin", "system volume information", "recovery"}
+
+
+def closed_reason(p):
+    """Why a resolved path is off limits in the wide mode, or None. Shared with doc_search (its index follows the
+    same rule). Closed: secrets; a network or device path (\\\\server\\share, \\\\?\\: "\\\\localhost\\c$\\...\\AppData"
+    would slip past the folder checks); the home folder's dot-folders and dot-files (.git-credentials, .netrc,
+    .docker, .cache\\huggingface\\token...); CLOSED_DIRS; a recycle bin / system folder on any drive."""
+    text = str(p)
+    if text.startswith("\\\\"):
+        return "network and device paths are closed to me"
+    if _secret(p):
+        return f"{p.name} looks like a secret (keys, passwords, tokens)"
+    home = Path.home().resolve()
+    if p.is_relative_to(home) and p != home and p.relative_to(home).parts[0].startswith("."):
+        return f"{home / p.relative_to(home).parts[0]} is a hidden settings folder"
+    for closed in CLOSED_DIRS:
+        if p == closed or p.is_relative_to(closed):
+            return f"{closed} is closed to me (Windows, programs, app data and my own folder stay off limits)"
+    if any(part.lower() in ANY_DRIVE_CLOSED for part in p.parts[1:]):
+        return "system folders are closed to me"
+    return None
+
+
 def _resolve(path, allow_root=True):
-    """Resolves a user/model-given path and makes sure it's inside an allowed folder."""
+    """Resolves a user/model-given path and checks it may be used. Wide mode (the default since 2026-11-21, the
+    owner's choice): any absolute path except CLOSED_DIRS and secrets (SECRET_NAMES / SECRET_FOLDERS); with
+    allow_root=False (a write, move or delete of the path itself) never a drive root, the home folder or Desktop /
+    Documents / Downloads as a whole. Changes still ask the owner (confirm). UMAY_ALLOWED_DIRS set: only those folders."""
     p = Path(os.path.expandvars(os.path.expanduser(path.strip().strip('"'))))
     if not p.is_absolute():
-        raise ToolError(f"Use an absolute path inside one of the allowed folders: {_ALLOWED_TEXT}")
+        raise ToolError("Use an absolute path (e.g. C:\\Users\\...\\Documents\\file.txt)."
+                        if WIDE else f"Use an absolute path inside one of the allowed folders: {_ALLOWED_TEXT}")
     p = p.resolve()
-    for root in ALLOWED_DIRS:
-        if p == root:
-            if not allow_root:
-                raise ToolError(f"Refusing to change the allowed folder itself: {root}")
-            return p
-        if p.is_relative_to(root):
-            return p
-    raise ToolError(f"Access denied. Only these folders are allowed: {_ALLOWED_TEXT}")
+    if not WIDE:
+        for root in ALLOWED_DIRS:
+            if p == root:
+                if not allow_root:
+                    raise ToolError(f"Refusing to change the allowed folder itself: {root}")
+                return p
+            if p.is_relative_to(root):
+                return p
+        raise ToolError(f"Access denied. Only these folders are allowed: {_ALLOWED_TEXT}")
+    why = closed_reason(p)
+    if why:
+        raise ToolError(f"Access denied: {why}.")
+    if not allow_root and (p == Path(p.anchor) or p in KEEP_WHOLE):
+        raise ToolError(f"Refusing to change {p} as a whole.")
+    return p
 
 
 def _run(fn):
@@ -163,7 +251,9 @@ def _declined():
 
 # Files that never leave the PC (WhatsApp, uploads to a site), whatever folder they're in.
 SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "*.ppk", "*.kdbx", "*.kdb",
-                "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*", "*.ovpn", "spotify_token*")
+                "id_rsa*", "id_ed25519*", "id_ecdsa*", "credentials*", "*.ovpn", "spotify_token*",
+                # wide mode (2026-11-21): the same names the repo's .gitignore keeps out, and the usual login files
+                "*token*", "*secret*", ".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc")
 SECRET_FOLDERS = {".ssh", ".gnupg", ".aws", ".azure", ".claude", ".state", "claude_communication_wichelberg"}
 
 
@@ -210,12 +300,21 @@ def search_files(pattern: str, folder: str = "") -> str:
         if ".." in pattern or Path(pattern).is_absolute():
             raise ToolError("Pattern must be a simple glob like '*.pdf'; use `folder` to pick where to search.")
         roots = [_resolve(folder)] if folder else ALLOWED_DIRS
-        results = []
+        results, began = [], time.monotonic()
         for root in roots:
-            for match in root.rglob(pattern):
-                results.append(str(match))
-                if len(results) >= MAX_SEARCH_RESULTS:
-                    return "\n".join(results) + f"\n(stopped at {MAX_SEARCH_RESULTS} results)"
+            # os.walk, not rglob: closed folders are pruned on the way (a search from C:\ in the wide mode must not
+            # list Windows' or AppData's files) and the time is capped
+            for dirpath, dirnames, filenames in os.walk(root):
+                here = Path(dirpath)
+                dirnames[:] = [d for d in dirnames if not (WIDE and closed_reason(here / d))]
+                for name in dirnames + filenames:
+                    if fnmatch.fnmatch(name.lower(), pattern.lower()) and not (WIDE and closed_reason(here / name)):
+                        results.append(str(here / name))
+                        if len(results) >= MAX_SEARCH_RESULTS:
+                            return "\n".join(results) + f"\n(stopped at {MAX_SEARCH_RESULTS} results)"
+                if time.monotonic() - began > SEARCH_SECONDS:
+                    found = "\n".join(results) if results else "Nothing found yet."
+                    return found + f"\n(stopped after {SEARCH_SECONDS} s: give a smaller `folder` to search all of it)"
         return "\n".join(results) if results else "No matching files found."
     return _run(run)
 
@@ -438,6 +537,20 @@ def find_applications(name: str) -> str:
     return "\n".join(f"- {app_name} | app_id: {app_id}" for _, app_name, app_id in scored[:8])
 
 
+def _app_by_name(name, apps):
+    """The app_id of the one installed app `name` plainly means (the same name, or the only app whose name holds it),
+    else None. 2026-11-11: "Run Discord" called launch_application("Discord") without find_applications; it was
+    refused as an unknown app_id and the talker then said Discord needed administrator rights."""
+    query = _normalize(name)
+    if len(query) < 3:
+        return None
+    same = [app_id for app_id, app_name in apps.items() if _normalize(app_name) == query]
+    if len(same) == 1:
+        return same[0]
+    holding = [app_id for app_id, app_name in apps.items() if query in _normalize(app_name)]
+    return holding[0] if len(holding) == 1 and not same else None
+
+
 def _exe_file(text):
     """The program a path means, or None if `text` isn't an .exe path. "Documents\\x.exe" is under the home folder,
     and a name typed or heard with stray spaces ("rustdesk-1.5. 1-x86_64.exe") still finds its file."""
@@ -489,6 +602,7 @@ def _steam_id_of_exe(text):
 
 def launch_application(app_id: str) -> str:
     def run():
+        nonlocal app_id
         import window_tools  # imports system_tools, which imports this module
 
         steam_id = _steam_id_of_exe(app_id)  # Baldur's Gate 3's .exe path was refused: Steam's folder isn't allowed
@@ -501,10 +615,13 @@ def launch_application(app_id: str) -> str:
                             "app_id.") from None
         apps = {} if exe else _installed_apps()
         if not exe and app_id not in apps:
+            app_id = _app_by_name(app_id, apps) or app_id
+        if not exe and app_id not in apps:
             return ("Unknown app_id. Call find_applications first and use an app_id from its results, or give the "
                     "full path of an .exe file.")
         name = exe.stem if exe else apps[app_id]
-        if not confirm("confirm_launch", name=exe.name if exe else name):
+        # `app` only for a Start-menu / Steam app: always_yes may keep an "always" for it, never for an .exe path
+        if not confirm("confirm_launch", name=exe.name if exe else name, **({} if exe else {"app": app_id})):
             return _declined()
         if exe:
             return window_tools.start_and_wait(name, lambda: os.startfile(str(exe), cwd=str(exe.parent)), exe.parent)
@@ -529,7 +646,8 @@ def _tool(name, description, properties, required):
     }
 
 
-_PATH_NOTE = f" Absolute paths only, inside: {_ALLOWED_TEXT}."
+_PATH_NOTE = (" Absolute paths only (any drive; Windows, program folders, AppData and secrets are closed)."
+              if WIDE else f" Absolute paths only, inside: {_ALLOWED_TEXT}.")
 _CONFIRM_NOTE = " Asks the user first; if they decline, don't retry."
 
 TOOLS = [

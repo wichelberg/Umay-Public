@@ -437,7 +437,7 @@ def _run_job(task, folders, job_dir):
 def _shut_down():
     """Plans the shutdown through system_tools (60 s warning, /iptal cancels), without asking."""
     notify = lambda key, **kwargs: _say(i18n.render(_lang(), key, **kwargs))
-    with pc_tools.channel(lambda keys, **kwargs: True, notify):
+    with pc_tools.channel(pc_tools.always_yes(lambda keys, **kwargs: True), notify):
         system_tools.schedule_shutdown("shutdown", 0)
 
 

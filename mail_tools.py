@@ -79,9 +79,10 @@ TOOLS = [{
     "function": {
         "name": "draft_mail",
         "description": (
-            "Opens a mail draft in Outlook with the address, subject and text filled in, for the user to read and "
-            "send. It never sends, and nothing here can: tell the user it's waiting for them. Use this for any mail, "
-            "never the mouse and keyboard. Write the text the user dictated word for word."),
+            "Opens a mail draft in the user's school / university Outlook (lecturers, the university, coursework) "
+            "with the address, subject and text filled in, for the user to read and send. It never sends: tell the "
+            "user it's waiting for them. Use this for school mail, never the mouse and keyboard; personal mail is "
+            "gmail_send. Write the text the user dictated word for word."),
         "parameters": {
             "type": "object",
             "properties": {

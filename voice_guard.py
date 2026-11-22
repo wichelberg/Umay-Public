@@ -1,6 +1,8 @@
 """Keeps Umay's voice models ready without getting in a game's way. The PC's health comes first.
 
-Every CHECK_SECONDS (BATTERY_CHECK_SECONDS on battery) it reads the NVIDIA GPU (nvidia-smi) and picks a mode:
+Every check_seconds() (1 s through NVML since 2026-11-22, CHECK_SECONDS with nvidia-smi, BATTERY_CHECK_SECONDS on battery)
+it reads the NVIDIA GPU and picks a mode (the always-on Inkling 2 Mini: stopped the moment a game starts, back a few
+seconds after it ends, UMAY_GUARD_CALM_SECONDS / UMAY_GUARD_FIRST_CALM_SECONDS):
 - game: something else keeps the GPU busy (>= UMAY_TTS_GPU_BUSY %, default 40, twice in a row),
   the GPU is at UMAY_HEALTH_GPU_TEMP (default 87 °C) or hotter, or its memory is 95% full.
   While our own models work (loading, answering, 5 s after) the load counts as ours, unless the VRAM
@@ -48,13 +50,20 @@ import npu
 import paths
 import voice
 
-CHECK_SECONDS = 5            # on mains power: a game is noticed in ~10 s
+CHECK_SECONDS = 5            # on mains power, read by nvidia-smi (a process each time): a game is noticed in ~10 s
+FAST_CHECK_SECONDS = 1        # read through NVML (the driver's own library, in this process: ~1 ms): the owner, 2026-11-22
 BATTERY_CHECK_SECONDS = 30    # nvidia-smi wakes a sleeping laptop GPU: rarely on battery
-BUSY_HITS = 2                 # readings in a row
-FIRST_CALM_SECONDS = 30       # after Umay starts
-CALM_SECONDS = 2 * 60         # after a game
+BUSY_HITS = 2                 # readings in a row (at CHECK_SECONDS; busy_hits() keeps it a time when the gap is shorter)
+BUSY_SECONDS = 5              # others' load this long in a row is a game (UMAY_GAME_BUSY_SECONDS) at a short gap
+FIRST_CALM_SECONDS = 30       # after Umay starts (UMAY_GUARD_FIRST_CALM_SECONDS)
+CALM_SECONDS = 2 * 60         # after a game (UMAY_GUARD_CALM_SECONDS). The always-on Inkling: a few seconds, so the
+#                               model is back right after the game; a game still holding VRAM keeps it out by "fits"
 MEMORY_FULL = 0.95            # share of VRAM: step aside
 MEMORY_ROOM = 0.90            # load only if the models fit under this share
+# The big model alone (llama backend: nothing else is loaded ahead beside it, Whisper on the NPU, Piper on the CPU) may
+# fill up to this share: Inkling 2 Mini as the owner runs it is 6.8 GB of the 8 GB card, which never fits under 90% with
+# the desktop's 0.2-0.5 GB. Still under MEMORY_FULL, so loading it is never a "game" by itself.
+BIG_MODEL_ROOM = 0.94
 COOL_MARGIN = 5               # °C below the temperature limit to load again
 # What each loaded model takes (measured: Whisper 1.22 GB, Chatterbox 2.73 GB with T3 in bf16, the local
 # qwen3.5:4b 3.7 GB at 4096 tokens: "llm" leaves room for its larger window). Piper runs on the CPU.
@@ -81,19 +90,47 @@ class Reading:
     temp: float      # °C
 
 
-@dataclass
-class State:
-    mode: str = "idle"
-    hits: int = 0
-    calm_since: float = None
-    calm_needed: float = FIRST_CALM_SECONDS
-
-
 def _setting(name, default):
     try:
         return float(os.environ.get(name, "").strip() or default)
     except ValueError:
         return default
+
+
+def first_calm_seconds():
+    return _setting("UMAY_GUARD_FIRST_CALM_SECONDS", FIRST_CALM_SECONDS)
+
+
+def calm_seconds():
+    return _setting("UMAY_GUARD_CALM_SECONDS", CALM_SECONDS)
+
+
+@dataclass
+class State:
+    mode: str = "idle"
+    hits: int = 0
+    calm_since: float = None
+    calm_needed: float = None
+
+    def __post_init__(self):
+        if self.calm_needed is None:
+            self.calm_needed = first_calm_seconds()
+
+
+def check_seconds(fast=None):
+    """The gap between two readings on mains power: UMAY_GAME_CHECK_SECONDS, else FAST_CHECK_SECONDS when NVML reads
+    the card (cheap), else CHECK_SECONDS (nvidia-smi is a process each time)."""
+    fast = _nvml.ready() if fast is None else fast
+    return max(0.5, _setting("UMAY_GAME_CHECK_SECONDS", FAST_CHECK_SECONDS if fast else CHECK_SECONDS))
+
+
+def busy_hits(gap=None):
+    """Busy readings in a row that make a game: BUSY_HITS at the old 5 s gap (10 s), and at a shorter gap as many as
+    UMAY_GAME_BUSY_SECONDS (5) take, so a second's spike of a browser is no game."""
+    gap = check_seconds() if gap is None else gap
+    if gap >= CHECK_SECONDS:
+        return BUSY_HITS
+    return max(BUSY_HITS, int(-(-_setting("UMAY_GAME_BUSY_SECONDS", BUSY_SECONDS) // gap)))
 
 
 def need_mb(tts_on_gpu=True, llm_local=False, llm_mb=0, stt=True):
@@ -112,10 +149,12 @@ def llm_must_go(reading, voice_mb, limit=None):
     return reading is None or reading.mem_used - voice_mb > limit
 
 
-def step(state, reading, now, plugged, ours_busy, ours_mb, preload=True, need=None):
+def step(state, reading, now, plugged, ours_busy, ours_mb, preload=True, need=None, hits_needed=BUSY_HITS,
+         room_share=MEMORY_ROOM):
     """The mode for this reading (pure: no GPU, no workers). ours_busy: a model is working right now,
     so the GPU load is partly ours; ours_mb: VRAM our loaded models take; need: VRAM the models loaded
-    ahead take together (default: Whisper and Chatterbox)."""
+    ahead take together (default: Whisper and Chatterbox); hits_needed: busy readings in a row for a game;
+    room_share: the share of the card the models loaded ahead may fill (BIG_MODEL_ROOM for the big model)."""
     if reading is None:  # no nvidia-smi: nothing to judge by
         return state.mode
     busy_limit = _setting("UMAY_TTS_GPU_BUSY", 40)
@@ -125,13 +164,13 @@ def step(state, reading, now, plugged, ours_busy, ours_mb, preload=True, need=No
     ours_only = ours_busy and reading.mem_used - ours_mb < OTHERS_GAME_MB
     others_busy = busy_limit > 0 and not ours_only and reading.util >= busy_limit
     state.hits = state.hits + 1 if others_busy else 0
-    if state.hits >= BUSY_HITS or reading.temp >= temp_limit or reading.mem_used >= MEMORY_FULL * reading.mem_total:
+    if state.hits >= hits_needed or reading.temp >= temp_limit or reading.mem_used >= MEMORY_FULL * reading.mem_total:
         if state.mode != "game":
-            state.calm_needed = CALM_SECONDS
+            state.calm_needed = calm_seconds()
         state.mode, state.calm_since = "game", None
         return state.mode
 
-    room = MEMORY_ROOM * reading.mem_total - (reading.mem_used - ours_mb)
+    room = room_share * reading.mem_total - (reading.mem_used - ours_mb)
     need = need_mb() if need is None else need
     # Nothing left to load (what is wanted ahead is loaded already) needs no room: the 35B alone is 6.8 GB of the 8 GB card,
     # so with the desktop's ~0.8 GB it never fits under MEMORY_ROOM, and after a restart with the server still up the mode
@@ -159,7 +198,69 @@ _started = {"on": False}
 listeners = []
 
 
+class _Nvml:
+    """The first NVIDIA card through NVML (nvml.dll, which the driver puts in System32), in this process: a reading costs
+    ~1 ms, where nvidia-smi starts a process (~50-100 ms of CPU). That makes a reading every second cheap (the owner,
+    2026-11-22: the always-on model goes the moment a game starts and comes back the moment it ends). Any failure:
+    None, and _read_gpu falls back to nvidia-smi."""
+
+    def __init__(self):
+        self._dll, self._handle, self._tried = None, None, False
+        self._lock = threading.Lock()
+
+    def _open(self):
+        if self._tried:
+            return self._handle is not None
+        self._tried = True
+        try:
+            import ctypes
+            dll = ctypes.WinDLL("nvml.dll")
+            if dll.nvmlInit_v2() != 0:
+                return False
+            handle = ctypes.c_void_p()
+            if dll.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
+                return False
+            self._dll, self._handle = dll, handle
+            return True
+        except (OSError, AttributeError):
+            return False
+
+    def ready(self):
+        with self._lock:
+            return self._open()
+
+    def read(self):
+        import ctypes
+
+        class Utilization(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+        class Memory2(ctypes.Structure):   # nvmlMemory_v2_t: what nvidia-smi shows ("used" without the driver's reserve)
+            _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong), ("reserved", ctypes.c_ulonglong),
+                        ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+        with self._lock:
+            if not self._open():
+                return None
+            util, mem, temp = Utilization(), Memory2(), ctypes.c_uint()
+            # v1's "used" counts ~260 MB the driver reserves (measured 2026-11-22: 480 MB against nvidia-smi's 220), which
+            # moved the 95% line; v2 matches nvidia-smi
+            mem.version = ctypes.sizeof(Memory2) | (2 << 24)
+            if (self._dll.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util))
+                    or self._dll.nvmlDeviceGetMemoryInfo_v2(self._handle, ctypes.byref(mem))
+                    or self._dll.nvmlDeviceGetTemperature(self._handle, 0, ctypes.byref(temp))):   # 0: the GPU's sensor
+                return None
+            return Reading(float(util.gpu), mem.used / 2 ** 20, mem.total / 2 ** 20, float(temp.value))
+
+
+_nvml = _Nvml()
+
+
 def _read_gpu():
+    if _nvml.ready():
+        reading = _nvml.read()
+        if reading is not None:
+            return reading
     exe = shutil.which("nvidia-smi")
     if not exe:
         return None
@@ -203,7 +304,17 @@ def _ours_mb(llm_mb):
 
 
 def _ours_busy():
-    return voice.workers_busy() or (local_llm.on() and local_llm.busy())
+    return voice.workers_busy() or (local_llm.on() and local_llm.busy()) or (local_llm.llama() and llama_server.busy())
+
+
+def _llm_mb():
+    """VRAM the local model takes now: while the big model's server starts, what it is filling is ours already (its
+    expected size), else the always-on Inkling's 7 GB coming up looked like another program's (OTHERS_GAME_MB)."""
+    if not local_llm.on():
+        return 0
+    if local_llm.llama() and llama_server.starting():
+        return llama_server.expected_vram_mb()
+    return local_llm.vram_mb()
 
 
 LLM_RETRY_SECONDS = 60  # after a failed load (Ollama not running): not every reading
@@ -335,11 +446,14 @@ def _loop():
             before = _state.mode
             reading = _make_room(_read_gpu())
             plugged = _plugged()
-            llm_mb = (local_llm.vram_mb() if local_llm.on() else 0) + coding_server.vram_mb()   # the coding model is ours
+            llm_mb = _llm_mb() + coding_server.vram_mb()   # the coding model is ours
             memory = local_llm.memory_model()
             ours = _ours_mb(llm_mb) + (local_llm.vram_mb(memory) if memory else 0)  # the memory's model is ours too
-            need = need_mb(voice.local_tts.on_gpu(), local_llm.on(), llm_mb, stt=not npu.asr_ready())
-            mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need)
+            # the big model not up: the room it needs is what it takes (7.2 GB for Inkling), not Ollama's 4 GB guess
+            room_for = llm_mb or (llama_server.expected_vram_mb() if local_llm.llama() else 0)
+            need = need_mb(voice.local_tts.on_gpu(), local_llm.on(), room_for, stt=not npu.asr_ready())
+            share = BIG_MODEL_ROOM if local_llm.llama() else MEMORY_ROOM
+            mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need, busy_hits(), share)
             if mode != before:
                 _log(f"{before} -> {mode} ({reading})")
             _say_waiting(mode, reading, ours, need)
@@ -348,7 +462,7 @@ def _loop():
                 listener(mode, _state.hits > 0)
         except Exception as e:  # never let the guard die: the voice would stay as it is
             _log(f"error: {type(e).__name__}: {e}")
-        time.sleep(CHECK_SECONDS if plugged else BATTERY_CHECK_SECONDS)
+        time.sleep(check_seconds() if plugged else BATTERY_CHECK_SECONDS)
 
 
 def start():

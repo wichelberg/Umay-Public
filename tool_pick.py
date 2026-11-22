@@ -42,7 +42,7 @@ QUERY_BEFORE = 300
 RESULT_CHARS = 400      # of a tool's answer, in what d3 reads (d3:mini: 1.3 s at 1k tokens, 5.3 s at 4k)
 ARGS_CHARS = 160
 DONE_SHOWN = 4
-# d3 calls a question about the world "none" ("What's the weather in London tomorrow?": none at 0.97) and the model
+# d3 calls a question about the world "none" ("What's the weather in <a city> tomorrow?": none at 0.97) and the model
 # then makes the answer up. So a first "none" for a message that asks something gets one more yes/no (0.7 s).
 # 2026-11-11: 0.64-0.98 for nine questions that need a search, 0.50 at most for 24 chat lines, 8 questions about the
 # owner and 4 a model knows ("What is the capital of Australia?" 0.04).
@@ -95,15 +95,26 @@ def _tool_vectors(tools):
         return _vectors["matrix"]
 
 
+# Words that name a hand on the mouse or keyboard: the screen tools are on the shortlist whatever the embedding says
+# (2026-11-21 23:45: "Click the Cloud chat box on the VS Code and write Continue" - Whisper's "Cloud" for Claude -
+# got a shortlist without click and type_text, d3 chose none and the talker said "Done").
+HANDS = re.compile(r"\b(?:click\w*|double-click\w*|type|typing|write|press\w*|scroll\w*|tıkla\w*|tikla\w*|bas\b|basın|"
+                   r"yaz\b|yazsana|yazar\s*m[ıi]s[ıi]n|kaydır\w*)\b", re.IGNORECASE)
+HAND_TOOLS = ("look_at_screen", "click", "type_text", "press_keys", "scroll")
+
+
 def _shortlist(query, tools, top, called=()):
     """Indexes of the tools d3 chooses among: all of a short list, else the `top` nearest to `query` by
     embedding plus the group mates (task_plan.GROUPS) of what this turn already called: after list_open_apps the
-    next tool is close_app, whatever the message's words are near to."""
+    next tool is close_app, whatever the message's words are near to; and the screen tools when the message asks
+    for a click, typing, a key or a scroll (HANDS)."""
     names = [t["function"]["name"] for t in tools]
     if len(tools) <= top:
         return list(range(len(tools)))
     near = [int(i) for i in np.argsort(-(_tool_vectors(tools) @ npu.embed([query])[0]))[:top]]
     mates = set().union(*[g for g in task_plan.GROUPS if g & set(called)] or [set()])
+    if HANDS.search(query or ""):
+        mates |= set(HAND_TOOLS)
     return sorted(set(near) | {i for i, n in enumerate(names) if n in mates or n in called})
 
 

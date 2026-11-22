@@ -88,7 +88,7 @@ PLACE_RETRY_SECONDS = 120
 def place_for(cached, setting=None, now=None):
     """The place to read the weather at. A named or coordinate setting (UMAY_WEATHER_LOCATION) is looked up once, and
     again when the setting changes. By IP it is looked up again every PLACE_MINUTES: it was found once and kept for good,
-    so the panel showed Ankara in London (2026-11-17). A failed lookup keeps the last place and tries again in
+    so after a trip the panel still showed the city it left (2026-11-17). A failed lookup keeps the last place and tries again in
     PLACE_RETRY_SECONDS. The place carries "setting" and "checked" (when it was looked up)."""
     setting = (setting if setting is not None else os.environ.get("UMAY_WEATHER_LOCATION", "")).strip()
     now = time.time() if now is None else now

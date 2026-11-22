@@ -19,6 +19,11 @@ $python = @(if (Get-Command python -ErrorAction SilentlyContinue) { "python" } e
     --hidden-import send2trash --hidden-import yt_dlp --hidden-import websockets.sync.server `
     --collect-submodules holidays --collect-data holidays `
     --collect-submodules ddgs --collect-all trafilatura --collect-all justext --collect-all courlan --collect-all htmldate --collect-all dateparser `
+    --hidden-import winrt.windows.ui.notifications --hidden-import winrt.windows.ui.notifications.management `
+    --hidden-import winrt.windows.applicationmodel --hidden-import winrt.windows.foundation --hidden-import winrt.windows.foundation.collections `
+    --hidden-import winrt.windows.media.ocr --hidden-import winrt.windows.graphics.imaging --hidden-import winrt.windows.globalization `
+    --hidden-import winrt.windows.storage.streams `
+    --collect-all playwright `
     main.py
 
 # UmayLights.exe (lights_worker.py): the keyboard light's helper, with the msix manifest that ties it to its sparse

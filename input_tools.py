@@ -276,6 +276,10 @@ def aim(target):
     if it says it isn't there, or None if it can't tell (no heavy model, offline, budget used): then the local
     model's own point is used. Measured 2026-11-05: Claude Code Haiku hit 27/29 targets on real screens (2 px
     median), the local 4b 50/60 on easier drawn ones, missing small boxes and tabs by 16-109 px."""
+    import screen_ocr  # a target written on the screen is found on this PC first (2026-11-21): no screenshot leaves it
+    local = screen_ocr.aim(target)
+    if local is not None:
+        return local
     if not heavy_model.on():
         return None
     image = screen_tools.view_jpeg()
@@ -298,10 +302,19 @@ def click(x: float, y: float, button: str = "left", double: bool = False, irreve
     with _lock:
         target = str(target or "").strip()
         double = double or str(button).lower() == "double"  # how the 4b asks for it, every time (2026-11-06)
+        auto = False
+        if target and screen_tools.to_screen(x, y) is None:
+            # No screenshot yet (2026-11-21: "click Claude's chat box and write Continue" failed four times over:
+            # click said "take a screenshot first", type_text "click first", and nothing was ever typed): the monitor
+            # with the window in front becomes the view, and the target is found on it (OCR first, then Haiku).
+            screen_tools.use_monitor(screen_tools.active_rect())
+            auto = True
         aimed = aim(target) if target and screen_tools.to_screen(x, y) is not None else None
         if aimed == MISSING:
             return (f'A closer look found no {target} on the latest screenshot, so nothing was clicked. Take a new '
                     "screenshot (scroll or zoom first if it may be out of view) and try again.")
+        if auto and not aimed:  # the model's x, y were never on this picture: no blind click
+            return _need_view()
         if aimed:
             x, y = aimed
         at = screen_tools.to_screen(x, y)

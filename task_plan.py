@@ -35,7 +35,8 @@ LOG_CHARS = 400
 READ_ONLY = {"read_file", "list_directory", "search_files", "web_search", "web_read_page", "web_browser_data",
              "web_find_in_site", "search_youtube", "search_memory", "look_at_screen", "list_open_apps",
              "find_applications", "list_processes", "list_runs", "list_alarms", "read_plan_item",
-             "whatsapp_chats", "whatsapp_messages"}
+             "whatsapp_chats", "whatsapp_messages", "watch_transfer", "gmail_list", "gmail_read",
+             "read_screen_text", "search_documents", "read_clipboard"}
 # A step with only these can't click, type or send: given those as group mates, the 4b did the whole task inside
 # "bring the app to the front", Send included, and the later steps wrote over it (2026-11-06).
 LOOKING = READ_ONLY | {"window_control", "launch_application", "send_screenshot"}
@@ -61,14 +62,15 @@ CLASSIFY_CHOICES = {
 # Group mates come along with a step's tools (21b), so a step that has to fall back (web_act -> click) can.
 GROUPS = [
     {"list_directory", "search_files", "read_file", "create_folder", "write_file", "move_path", "delete_path",
-     "organize_downloads", "open_path"},
+     "organize_downloads", "open_path", "watch_transfer", "search_documents", "read_clipboard", "copy_to_clipboard"},
     {"web_search", "search_memory", "open_in_browser", "search_youtube", "open_youtube_result", "open_youtube_channel",
      "open_latest_youtube_video", "web_tabs",
-     "web_read_page", "web_act", "web_browser_data", "control_video", "web_find_in_site"},
+     "web_read_page", "web_act", "web_browser_data", "control_video", "web_find_in_site", "page_watch"},
     {"look_at_screen", "send_screenshot", "click", "scroll", "type_text", "press_keys", "move_mouse",
-     "window_control"},
+     "window_control", "read_screen_text"},
     {"media_key", "set_volume", "spotify", "control_video"},
     {"whatsapp_chats", "whatsapp_messages", "send_whatsapp_file", "call_owner"},
+    {"gmail_list", "gmail_read", "gmail_reply", "gmail_send"},
     {"find_applications", "launch_application", "list_open_apps", "window_control", "close_app", "list_processes",
      "end_process", "open_in_vscode", "open_terminal", "run_python", "list_runs", "stop_run"},
     {"list_alarms", "add_reminder", "set_alarm_active", "delete_alarm", "add_to_calendar", "plan_day",
@@ -260,15 +262,33 @@ def make(request, recent, tools, today):
     if recent:
         prompt += f"The conversation just before (for context):\n{recent}\n\n"
     prompt += f"Request from the owner: {request}"
-    names = {t["function"]["name"] for t in tools}
+    import gmail_tools
+    # The owner, 2026-11-21: only the local planner (gpt-oss) sees the mail tools, and a request about mail, or one in
+    # a conversation that showed mail, is never planned by the cloud: no usable local plan -> the owner is told
+    # (planner_failed). Anything else falls back to Haiku as before, with a catalog that has no mail tools.
+    mail = gmail_tools.about_mail(request) or gmail_tools.private_recent()
+    cloud_tools = [t for t in tools if t["function"]["name"] not in gmail_tools.NAMES]
     local = heavy_model.is_local("plan")
+    first = tools if local else cloud_tools
+    names = {t["function"]["name"] for t in first}
     schema = with_tool_enum(SCHEMA, names) if local else SCHEMA
     plan = check(heavy_model.ask(prompt + (LOCAL_HINT if local else ""), "plan", schema=schema,
-                                 system=PLANNER + catalog(tools)), names)
-    if plan is None and local and heavy_model.setting() is not None:
+                                 system=PLANNER + catalog(first), cloud=not local and not mail), names)
+    if plan is None and local and not mail and heavy_model.setting() is not None:
         # the local planner gave none that can be used (it was off, slow or wrote no steps): Haiku writes it, as before
-        plan = check(heavy_model.ask(prompt, "plan", schema=SCHEMA, system=PLANNER + catalog(tools), local=False), names)
+        cloud_names = {t["function"]["name"] for t in cloud_tools}
+        plan = check(heavy_model.ask(prompt, "plan", schema=SCHEMA, system=PLANNER + catalog(cloud_tools), local=False),
+                     cloud_names)
+    _last["planner_failed"] = plan is None and mail and heavy_model.on()
     return plan
+
+
+_last = {"planner_failed": False}
+
+
+def planner_failed():
+    """True when the last make() was about mail and the local planner gave no usable plan (no cloud planner then)."""
+    return _last["planner_failed"]
 
 
 def step_tools(step, names, last=False):

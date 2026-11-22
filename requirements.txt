@@ -22,6 +22,15 @@ winrt-Windows.Foundation.Collections
 winrt-Windows.Devices.Lights
 winrt-Windows.Devices.Enumeration
 winrt-Windows.UI
+winrt-Windows.UI.Notifications
+winrt-Windows.UI.Notifications.Management
+winrt-Windows.ApplicationModel
+winrt-Windows.Media.Ocr
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Globalization
+winrt-Windows.Storage.Streams
+# flight_finder's hidden browser; its Chromium: python -m playwright install chromium (%LOCALAPPDATA%\ms-playwright)
+playwright
 ddgs
 trafilatura
 pypdf

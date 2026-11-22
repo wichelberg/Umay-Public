@@ -68,8 +68,17 @@ def model_path():
     return Path(_env("UMAY_PLANNER_MODEL"))
 
 
+def _big():
+    """The big-model backend is on (local_llm.llama(): Inkling 2 Mini since 2026-11-22, always up but in a game): this
+    planner's users (research.py, pdf_study.py, topic_research.py) go to it instead, and no CPU planner is started."""
+    import local_llm    # (it doesn't import this module)
+    return local_llm.llama()
+
+
 def available():
-    """The settings name a model file and a llama-server.exe that exist."""
+    """The settings name a model file and a llama-server.exe that exist (or the big-model backend answers for it)."""
+    if _big():
+        return True
     return bool(_env("UMAY_PLANNER_MODEL")) and model_path().is_file() and exe().is_file()
 
 
@@ -303,7 +312,11 @@ def save_prefix(system):
 
 def ask_json(prompt, schema, system="", max_tokens=1500, timeout=300):
     """An answer that fits `schema` (the server enforces it, enums included), as a dict. Starts the server first. Raises
-    requests' errors / ValueError when it doesn't give one."""
+    requests' errors / ValueError when it doesn't give one. With the big-model backend on, that model answers."""
+    if _big():
+        import local_llm
+        with local_llm.working(background=True):
+            return llama_server.ask_json(prompt, schema, system=system, max_tokens=max_tokens, timeout=timeout)
     ensure()
     with _lock:
         _state["inflight"] += 1
