@@ -36,6 +36,7 @@ DB: %LOCALAPPDATA%\\Umay\\umay_memory.db (UMAY_CORTEX_DB). Log: %LOCALAPPDATA%\\
 UMAY_CORTEX=off: none of it.
 """
 import difflib
+import functools
 import json
 import os
 import re
@@ -189,7 +190,18 @@ CREATE TABLE IF NOT EXISTS topics(id TEXT PRIMARY KEY, topic TEXT NOT NULL, firs
   asks INTEGER DEFAULT 1, last_studied INTEGER, studied INTEGER DEFAULT 0, urls TEXT, holder TEXT, status TEXT DEFAULT 'open');
 """
 
-OWNER_SPEAKS = re.compile(r"^(?!Umay:|—:)[^:\n]{1,40}:\s*\S")
+# A line that starts one of the owner's turns: the mic (🎤:), the text box (You:, or their name), Telegram
+# ("<name> (Telegram):"). Until 2026-11-24 any "Words:" line counted, so the later lines of Umay's own replies
+# ("Step 1: ...", "Done so far: ...", "Shares reacted well: ...") were read as the owner's: 120+ lines in the logs.
+@functools.lru_cache(maxsize=4)
+def _owner_speaks(name):
+    return re.compile(rf"^(?:🎤|You|{re.escape(name)}|[^:\n]{{1,40}} \(Telegram\)):\s*\S")
+
+
+def owner_speaks(line):
+    return bool(_owner_speaks(os.environ.get("UMAY_USER_NAME", "").strip() or "You").match(line))
+
+
 LOG_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})")
 
 
@@ -268,7 +280,7 @@ def said_at(name):
 
 def owner_lines(text):
     """The lines the owner said (🎤:, You:, Name (Telegram):), not Umay's nor the closing marks."""
-    return [line for line in text.splitlines() if OWNER_SPEAKS.match(line)]
+    return [line for line in text.splitlines() if owner_speaks(line)]
 
 
 def kin_said(fact, owner_said):
@@ -329,8 +341,8 @@ def for_model(text, limit=CONVO_CHARS):
     out = []
     for i, line in enumerate(lines):
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        keep = OWNER_SPEAKS.match(line) or len(line) <= UMAY_LINE_CHARS or \
-            (OWNER_SPEAKS.match(nxt) and POINTS_BACK.search(nxt))
+        keep = owner_speaks(line) or len(line) <= UMAY_LINE_CHARS or \
+            (owner_speaks(nxt) and POINTS_BACK.search(nxt))
         out.append(line if keep else line[:UMAY_LINE_CHARS].rstrip() + " [...]")
     text = "\n".join(out)
     if len(text) <= limit:
@@ -900,8 +912,9 @@ class Learner:
     the owner is AFK (full pass and research only then). news() -> who the newsfeed follows (research topics)."""
 
     def __init__(self, store, folder, ask=ask_json, embedder=embed, now=time.time, search=None, remaining=None,
-                 away=lambda: False, news=lambda: [], project_roots=None):
+                 away=lambda: False, news=lambda: [], project_roots=None, style=None):
         self.store, self.folder = store, Path(folder)
+        self.style = style          # style.catch_up (start() only): the owner's feedback on how she talks
         self.project_roots = {Path.home() / "Documents" / name: branch for name, branch in PROJECT_ROOTS.items()} \
             if project_roots is None else project_roots
         self.ask, self.embed, self.now = ask, embedder, now
@@ -1579,6 +1592,11 @@ class Learner:
             except (requests.RequestException, ValueError, KeyError) as e:
                 _log(f"{path.name}: {type(e).__name__}: {e}")
                 return  # Ollama away or a broken answer: the next check tries again
+        if can_run() and self.style:
+            try:
+                self.style(self.folder, self.ask, embed=self.embed, can_run=can_run, log=_log)
+            except Exception as e:
+                _log(f"style: {type(e).__name__}: {e}")
         if can_run():
             self.maintain()
         if can_run() and away:
@@ -1587,6 +1605,9 @@ class Learner:
             self.research()
         if can_run() and away:
             topic_research.study_next(away, now=self.now(), store=self.store)  # what the owner asked about, studied properly
+        if can_run() and away and self.style:
+            import trait  # a personality word the owner gave (start() only, like the style list)
+            trait.study_next(away)
         if can_run() and away and not passing:
             self.tidy()
         return passing
@@ -2529,7 +2550,9 @@ def start(folder, can_run, search=None, remaining=None, away=lambda: False, news
     # Nothing runs yet: a state the db still holds is from a process that ended mid-work. 2026-11-11 21:31 a restart
     # cut a research short and the wallpaper said "researching" for hours (set_state's "idle" never came).
     store().set_state("idle")
-    learner = Learner(store(), folder, ask=ask, search=search, remaining=remaining, away=away, news=news)
+    import style  # imports this module (owner_speaks): here, not at the top
+    learner = Learner(store(), folder, ask=ask, search=search, remaining=remaining, away=away, news=news,
+                      style=style.catch_up)
     _learner["it"] = learner
 
     def loop():

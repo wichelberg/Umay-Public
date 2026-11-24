@@ -156,10 +156,14 @@ def _int(name, default, low=1):
         return default
 
 
+QUIET = ("topic", "trait")
+
+
 def quiet(job):
-    """A topic job (source "topic": topic_research studies a topic the owner asked about while they are away): shorter,
-    and it tells nobody; what it finds goes into the memory and its report into the "auto" folder."""
-    return (job or {}).get("source") == "topic"
+    """A job of its own while the owner is away (source "topic": topic_research studies a topic they asked about; "trait":
+    trait.py reads about a personality word they gave): shorter, and it tells nobody; what it finds goes to its module
+    (_remember) and its report into the "auto" folder."""
+    return (job or {}).get("source") in QUIET
 
 
 def max_pages(job=None):
@@ -341,7 +345,7 @@ def _save(job):
     try:
         home().mkdir(parents=True, exist_ok=True)
         keep = {k: v for k, v in job.items() if k in ("id", "topic", "created", "plan", "notes", "claims", "done", "report",
-                                                      "searched", "stats", "source", "mode", "files")}
+                                                      "searched", "stats", "source", "mode", "files", "trait", "angle")}
         _file(job).write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
@@ -577,8 +581,16 @@ def _run(job):
 
 
 def _remember(job, findings, summary):
-    """What the job verified goes into the memory (topic_research.ingest): the owner's own "research X" too. A bug there
+    """What the job verified goes into the memory (topic_research.ingest): the owner's own "research X" too. A trait job's
+    findings go to trait.learn_round instead (how a personality behaves is not knowledge for the memory). A bug there
     must not lose the report."""
+    if job.get("source") == "trait":
+        try:
+            import trait
+            trait.learn_round(job, findings)
+        except Exception as e:
+            memory_cortex._log(f"trait: learning failed: {type(e).__name__}: {e}")
+        return
     try:
         import topic_research
         n = topic_research.ingest(job["topic"], findings, summary)
@@ -625,8 +637,9 @@ def _deliver(job, path, summary, stats):
         pass
 
 
-def start(topic, source="other"):
-    """Starts the job on a thread and answers at once. One at a time."""
+def start(topic, source="other", extra=None):
+    """Starts the job on a thread and answers at once. One at a time. `extra`: fields kept with the job (trait.py's word
+    and angle), saved so a restart still knows them."""
     with _lock:
         if _job["thread"] is not None and _job["thread"].is_alive():
             return f"I'm already researching \"{_job['topic'][:60]}\", dear. It's at: {_job['stage'] or 'starting'}."
@@ -638,7 +651,7 @@ def start(topic, source="other"):
             note = ""
         stamp = datetime.now()
         job = {"id": f"{stamp:%Y%m%d-%H%M%S}-{hashlib.sha1(topic.encode('utf-8', 'replace')).hexdigest()[:6]}",
-               "topic": topic, "created": stamp.isoformat(timespec="seconds"), "source": source}
+               "topic": topic, "created": stamp.isoformat(timespec="seconds"), "source": source, **(extra or {})}
         _launch(job)
     return (f"On it, dear. I'll research \"{topic[:80]}\" and check the claims against each other. It takes 15 to 40 minutes. "
             f"The report goes to Documents\\Umay Research and to Telegram.{note}")
@@ -657,8 +670,8 @@ def _launch(job):
 
 
 def topic_running():
-    """A topic job (quiet, while the owner is away) is running: topic_research stops it when they come back."""
-    return _job["thread"] is not None and _job["thread"].is_alive() and _job.get("source") == "topic"
+    """A quiet job (topic or trait, while the owner is away) is running: topic_research stops it when they come back."""
+    return _job["thread"] is not None and _job["thread"].is_alive() and _job.get("source") in QUIET
 
 
 def stop():

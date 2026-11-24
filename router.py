@@ -3,9 +3,12 @@ layer 3 (the model with all tools, as today). Deterministic scoring over word ca
 2026-11-05): G_w (how much of the text is understood command language), margin (how clearly one category wins), S_1;
 a resolver per category turns the words into (tool, params) only when it is sure.
 
-SHADOW ONLY for now (the owner's choice, 2026-11-05): nothing is executed here. ai_assistant asks route() for each
-message the model handles and log() writes what layer 1 WOULD have done next to the tools the model really called,
-to %LOCALAPPDATA%\\Umay\\router_shadow.jsonl. `python router.py review` summarises it. UMAY_ROUTER=off stops it.
+Shadow by default (the owner's choice, 2026-11-05): ai_assistant asks route() for each message the model handles
+and log() writes what layer 1 WOULD have done next to the tools the model really called, to
+%LOCALAPPDATA%\\Umay\\router_shadow.jsonl. `python router.py review` summarises it. UMAY_ROUTER=off stops it.
+UMAY_ROUTER=on (the owner's go after the review of 1631 messages, 2026-11-23: 47 layer-1, none wrong): `live()` hands
+ai_assistant the LIVE actions (video fullscreen / play / pause, open or close an app, lock, YouTube) and it runs them
+through its own tool path, so every confirmation stays; the log marks those lines "ran": "local" with the results.
 
 Layer 2 (the model with only a few tools) is off: measured on this PC (qwen3.5-4b, Ollama) it was slower than
 layer 3 (median 1.21 s vs 0.96 s per command: Ollama keeps the full tool list's prompt cached, every small set is
@@ -580,6 +583,12 @@ def r_media(t):
         return "media_key", {"action": "previous"}
     if t.verb in ("skip", "next") or ("next" in t.words and {"song", "track"} & set(t.words)):
         return "media_key", {"action": "next"}
+    if t.verb in ("pause", "resume", "unpause", "stop", "play", "start") and {"video", "videos"} & set(t.words):
+        if {"music", "song", "track", "playback"} & set(t.words):
+            return None              # "pause the video and the music": two players
+        # The browser's video itself, read back: the play/pause key is a toggle and goes to Spotify when it is open,
+        # so "unpause the video" on a playing video paused it (control_video checks the page, 2026-11-23)
+        return "control_video", {"action": "pause" if t.verb in ("pause", "stop") else "play"}
     if t.verb in ("pause", "resume", "unpause", "stop", "play", "start"):
         if t.verb in ("play", "start", "stop") and not {"music", "song", "track", "playback"} & set(t.words):
             return None
@@ -852,6 +861,36 @@ L1_ALLOWED = {"media_key", "set_volume", "control_video", "search_youtube", "ope
 
 READS = {("set_volume", ())}   # answers a question; every other layer-1 action changes something
 
+# What layer 1 really runs with UMAY_ROUTER=on (the owner's choice after the review, 2026-11-23: "the safe commands"):
+# fullscreen / play / pause of the browser's video, opening and closing an app, locking, YouTube. The rest of
+# L1_ALLOWED (the media key, volume, folders, shutdown, alarms) stays in the shadow log. Every tool here asks or
+# checks its own result; launch_application and close_app ask the owner first (pc_tools.confirm).
+LIVE = {"control_video": {"action": {"fullscreen", "play", "pause"}}, "launch_application": {}, "close_app": {},
+        "lock_pc": {}, "search_youtube": {}, "open_in_browser": {"url": {"https://www.youtube.com"}}}
+
+
+def is_live(action):
+    tool, params = action
+    rules = LIVE.get(tool)
+    return rules is not None and all(params.get(k) in allowed for k, allowed in rules.items())
+
+
+# A tool's answer that says it worked: anything else (asked and declined, several apps match, no window, "NOT done")
+# is told to the owner by the model, never retried by it (2026-11-18 a launch that wanted admin rights ended in the
+# model pressing keys and clicking for 118 s).
+SUCCESS = {"control_video": ("The video is fullscreen now", "The video is already fullscreen", "Opera GX is fullscreen now",
+                             "Opera GX is already fullscreen", "Paused. ", "Playing. "),
+           "launch_application": (),       # start_and_wait: "<name> is open: its window ... is on the screen."
+           "close_app": ("Closed ",), "lock_pc": ("Locked the PC",),
+           "open_in_browser": ("Opened https://www.youtube.com",), "search_youtube": ("Opened the search in Opera GX.",)}
+
+
+def succeeded(tool, result):
+    result = str(result)
+    if tool == "launch_application":
+        return " is open: its window " in result
+    return result.startswith(SUCCESS.get(tool, ()) or ("\0",))
+
 
 def resolve(t):
     fn = RESOLVERS.get(t.top)
@@ -946,8 +985,20 @@ _lock = threading.Lock()
 
 
 def mode():
-    """"shadow" (default): decide and log, run nothing. "off": nothing at all."""
-    return "off" if os.environ.get("UMAY_ROUTER", "").strip().lower() == "off" else "shadow"
+    """"shadow" (default): decide and log, run nothing. "on": layer 1 runs the LIVE actions itself (ai_assistant),
+    the rest is logged as in shadow. "off": nothing at all. The owner's "on" is in Apps\\Umay\\.env, never in the
+    Windows user environment: the tests see that one, and they must not close apps."""
+    value = os.environ.get("UMAY_ROUTER", "").strip().lower()
+    return value if value in ("off", "on") else "shadow"
+
+
+def live(plan):
+    """The actions layer 1 runs now, in order, or None: only with UMAY_ROUTER=on, and only when every task of the
+    message is layer 1 and LIVE ("close spotify and pause the music": the model does both)."""
+    if plan is None or plan.layer != 1 or mode() != "on":
+        return None
+    actions = plan.local_actions
+    return actions if actions and all(is_live(a) for a in actions) else None
 
 
 def log_path():
@@ -1003,8 +1054,9 @@ def _task_record(d):
             "unknown": t.unknown}
 
 
-def log(plan, source, tool_calls, seconds, answer=""):
-    """One line per message the model handled: the router's decision next to what the model really did."""
+def log(plan, source, tool_calls, seconds, answer="", results=None):
+    """One line per message: the router's decision next to what the model really did. `results`: layer 1 ran
+    the actions itself (UMAY_ROUTER=on), these are the tools' answers; then "model_tools" are its own calls."""
     if plan is None:
         return
     record = {"at": datetime.now().isoformat(timespec="seconds"), "source": source, "text": plan.text,
@@ -1012,6 +1064,11 @@ def log(plan, source, tool_calls, seconds, answer=""):
               "tasks": [_task_record(d) for d in plan.tasks],
               "model_tools": [[name, args] for name, args in tool_calls], "model_seconds": round(seconds, 2),
               "answer": (answer or "")[:200]}
+    if results is not None:
+        record["ran"] = "local"
+        record["results"] = [str(r)[:200] for r in results]
+        record["failed"] = len(results) != len(plan.local_actions) or \
+            not all(succeeded(a[0], r) for a, r in zip(plan.local_actions, results))
     try:
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1051,9 +1108,19 @@ def review(path=None, since=None):
             continue
         if since is None or r["at"] >= since:
             records.append(r)
+    ran = [r for r in records if r.get("ran") == "local"]
+    records = [r for r in records if r.get("ran") != "local"]
     local = [r for r in records if r["local"]]
     lines = [f"{len(records)} messages went to the model; layer 1 would have taken {len(local)} "
              f"({len(local) / max(1, len(records)):.0%})."]
+    if ran:   # UMAY_ROUTER=on: what layer 1 really did, and what each tool answered
+        failed = [r for r in ran if r.get("failed")]
+        lines.append(f"Layer 1 ran {len(ran)} messages itself ({len(failed)} not done: told by the model).")
+        for r in ran:
+            lines.append(f"\n[{'NOT DONE' if r.get('failed') else 'ran'}] {r['at']} ({r['source']}) {r['text'][:120]!r}"
+                         f"\n   ran:    {r['local']} in {r['model_seconds']} s"
+                         f"\n   result: {r.get('results')}\n   said:   {r['answer'][:120]!r}")
+        lines.append("\nThe messages the model handled:")
     kinds = Counter()
     for r in local:
         calls = r["model_tools"]
@@ -1068,7 +1135,7 @@ def review(path=None, since=None):
                      f"   router would: {r['local']}\n"
                      f"   model did:    {[c[0] + json.dumps(c[1] or {}, ensure_ascii=False) for c in calls][:5]}"
                      f" in {r['model_seconds']} s")
-    lines.insert(1, "  " + ", ".join(f"{k}: {v}" for k, v in kinds.most_common()))
+    lines.insert(1, "  " + ", ".join(f"{k}: {v}" for k, v in kinds.most_common()))   # under the first line
     lines.append("\nCheck every DIFFERENT / MODEL DID NOTHING line: which one was right? A wrong router action "
                  "there means a rule to fix before layer 1 is turned on.")
     return "\n".join(lines)

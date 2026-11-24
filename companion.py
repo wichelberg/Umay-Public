@@ -254,6 +254,25 @@ def clean(text):
     return text.strip('"“”').strip()
 
 
+GREETING = re.compile(r"^\s*(?:good\s+(?:morning|afternoon|evening|day)|hello|hi|hey|günaydın|merhaba)\b", re.I)
+
+
+def without_greeting(text, names=()):
+    """The line without a greeting in front ("Good morning, dear Wichelberg. Russia is ..." -> "Russia is ..."): only
+    the day's first talk greets (2026-11-23: news at 14:28 and 19:03 began "Good morning, dear"; the prompt had no time
+    and the model opens every talk it starts with one). Only a greeting with nothing but "dear" / "my" / the owner's
+    names before its full stop goes: "Hello, the flight search is done." keeps its news."""
+    m = GREETING.match(text or "")
+    if not m:
+        return text
+    allowed = {"dear", "my", "there", "again"} | {w.lower() for n in names for w in re.findall(r"\w+", n or "")}
+    rest = re.match(r"([\s,]*(?:\w+[\s,]*)*?)[.!]\s+", text[m.end():])
+    if not rest or not set(re.findall(r"\w+", rest.group(1).lower())) <= allowed:
+        return text
+    tail = text[m.end() + rest.end():].strip()
+    return tail[:1].upper() + tail[1:] if tail else text
+
+
 def mic_ok():
     """Programs whose microphone use doesn't keep her quiet (UMAY_MIC_OK, comma-separated parts of their path):
     Discord by default (the owner, 2026-11-04: she may talk while Discord is open, not during a Meet)."""
@@ -317,6 +336,8 @@ class Companion:
         self.looking = False
         self.due = {}      # what runs when: news, markets, weather
         self.plan_phone = []  # away: "did you do it?" on Telegram, waiting [{"id", "text", "pending", "at"}]
+        self.style_phone = []  # style.py's proposals on Telegram, waiting [{"id", "pending", "at"}]
+        self.style_now = False  # /tarz öner: propose on the next tick
         self.store = self._load()
 
     # state ---------------------------------------------------------------------------------------------------
@@ -360,18 +381,25 @@ class Companion:
 
     # words ---------------------------------------------------------------------------------------------------
 
-    def _words(self, facts, how, ending=""):
-        """Her own words for the facts: aloud or written, opening a conversation."""
+    def _words(self, facts, how, ending="", greets=False):
+        """Her own words for the facts: aloud or written, opening a conversation. greets: the day's first talk
+        (_look_and_greet); any other line starts with the point, never "good morning" (the model gets the time too)."""
         owner = self.d["owner"]()
+        now = datetime.now()
+        when = f"It is {now:%H:%M} now. " + ("" if greets else
+                                             "You already greeted them today: no greeting (no good morning, good "
+                                             "afternoon, good evening or hello), start with the point. ")
         prompt = (
             f"{self.d['persona']()}\n\n"
             f"Right now you start a conversation with {owner or 'the person you look after'} yourself, without "
-            f"being asked ({how}). Tell the facts below in English, in one or two short sentences, the way you "
+            f"being asked ({how}). {when}Tell the facts below in English, in one or two short sentences, the way you "
             "talk (crisp, Jarvis-like, \"dear\" at most once): the point, not commentary or feelings about it. "
             "Names exactly as written. Only the facts given: invent nothing (no guesses about the room, their mood or their day), no emoji, no lists. "
             f"{ending}\n\nFacts:\n{facts}\n\nAnswer with only the words you say.")
         try:
             text = clean(self.d["ask"](prompt))
+            if text and not greets:
+                text = without_greeting(text, [owner or ""])
             if text:
                 return text
         except Exception as e:
@@ -486,16 +514,16 @@ class Companion:
                 self.tell(line.removeprefix("- "), "urgent", "watch_back")
 
     def _say(self, facts, way, level, ending="You may end with a question of a few words, if one fits.", hint="",
-             on_click=None):
+             on_click=None, greets=False):
         if way == "speak":
-            text = self._words(facts, "spoken aloud at the PC", ending)
+            text = self._words(facts, "spoken aloud at the PC", ending, greets)
             if self.d["speak"](text, hint):
                 self.d["toast"](text, on_click)
                 _log(f"said aloud ({level}): {text}")
             else:
                 way = "write"
         if way == "write":
-            text = self._words(facts, "written in a chat window on their screen", ending)
+            text = self._words(facts, "written in a chat window on their screen", ending, greets)
             self.d["write"](text, hint)
             self.d["toast"](text, on_click)
             _log(f"written ({level}): {text}")
@@ -541,6 +569,38 @@ class Companion:
             self.plan_phone.append({"id": item["id"], "text": item["text"], "pending": pending,
                                     "at": time.time()})
             _log(f"away, asked on Telegram: {item['text']}")
+
+    def _style(self, s):
+        """The style list (style.py): a Keep / No pressed on a proposal decides it, one unanswered for
+        style.ASKED_DAYS loses its buttons (it comes again with the next ones); then the week's proposals, never in
+        the quiet hours or a game, or the ones "/tarz öner" asked for now."""
+        import style
+
+        still = []
+        for q in self.style_phone:
+            pending = q["pending"]
+            if pending is not None and pending["event"].is_set():
+                self.d["forget_phone"](pending)
+                rule = style.answer(q["id"], pending["ok"])
+                if rule:
+                    self.d["notify"](f"Kept: \"{rule['rule']}\". I'll talk that way from now on." if pending["ok"]
+                                     else f"All right, I won't keep \"{rule['rule']}\".")
+                    _log(f"style: {'kept' if pending['ok'] else 'rejected'} {rule['rule']!r}")
+            elif time.time() - q["at"] >= style.ASKED_DAYS * 86400:
+                self.d["retire_phone"](pending, "(not answered: I'll ask again another time)")
+            else:
+                still.append(q)
+        self.style_phone = still
+        now, self.style_now = self.style_now, False
+        if self.style_phone or not (now or (style.due() and not s["quiet"] and not s["gaming"])):
+            return
+        items = style.to_propose(everything=now)
+        for item in items:
+            pending = self.d["ask_phone"](style.question(item), "Keep it ✅", "No")
+            self.style_phone.append({"id": item["id"], "pending": pending, "at": time.time()})
+        if items:
+            style.mark_asked([i["id"] for i in items])
+            _log(f"style: proposed {len(items)} on Telegram")
 
     def _phone_follow_up(self, s):
         """The Telegram questions: a button pressed (or the to-do ticked off in a typed answer) closes one; the
@@ -756,7 +816,7 @@ class Companion:
             self._say(facts, way, "important",
                       f"It is the day's first talk: say {greeting}, tell only what matters in this briefly (two or "
                       "three short sentences; to-dos left from earlier, if any, by name), then ask in a few words "
-                      "what they will do today.", hint=PLAN_HINT)
+                      "what they will do today.", hint=PLAN_HINT, greets=True)
             # Only once it was said: 2026-11-04 07:02 the owner shut the PC down while she was getting the facts
             # ready, the day counted as greeted, and at 12:09 she didn't say good morning.
             self.store["greeted"] = today
@@ -856,6 +916,10 @@ class Companion:
                     _log(f"{name} failed: {e!r}")
         self._break(s)
         try:
+            self._style(s)
+        except Exception:
+            _log("style failed:\n" + traceback.format_exc())
+        try:
             self._plan(s)
         except Exception:
             _log("plan failed:\n" + traceback.format_exc())
@@ -880,6 +944,22 @@ def start(deps):
         return
     _it["companion"] = Companion(deps)
     threading.Thread(target=_it["companion"].run, daemon=True).start()
+
+
+def propose_style():
+    """/tarz öner: the style proposals go to Telegram on the next tick (within TICK_SECONDS). The reply's text."""
+    import style
+
+    c = _it["companion"]
+    if c is None:
+        return "My companion is off, so I can't send proposals now."
+    if c.style_phone:
+        return f"{len(c.style_phone)} proposal(s) already wait for your answer above."
+    n = len(style.to_propose(everything=True))
+    if not n:
+        return "Nothing to propose yet: no new feedback on how I talk, and no behaviour from my reading."
+    c.style_now = True
+    return f"Sending {n} proposal(s) now."
 
 
 def tell(fact, level="notable", kind="other", on_click=None):

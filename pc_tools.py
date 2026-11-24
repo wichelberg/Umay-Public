@@ -208,12 +208,27 @@ def closed_reason(p):
     return None
 
 
+HOME_FOLDERS = {"desktop", "documents", "downloads", "pictures", "music", "videos", "onedrive"}
+
+
+def _home_fixed(p):
+    """The model doesn't know the Windows user name: on 2026-11-23 it wrote C:\\Users\\<the owner's first name>\\Documents\\
+    Projects\\Cloudy and mkdir failed with "Access is denied: C:\\Users\\<name>". A path in a user folder that doesn't
+    exist, or a bare "Documents\\Projects\\x", is taken as the real home folder's. Other paths are left alone."""
+    parts = p.parts
+    if not p.is_absolute():
+        return Path.home().joinpath(*parts) if parts and parts[0].lower() in HOME_FOLDERS else p
+    if len(parts) >= 3 and parts[1].lower() == "users" and not Path(parts[0], parts[1], parts[2]).exists():
+        return Path.home().joinpath(*parts[3:])
+    return p
+
+
 def _resolve(path, allow_root=True):
     """Resolves a user/model-given path and checks it may be used. Wide mode (the default since 2026-11-21, the
     owner's choice): any absolute path except CLOSED_DIRS and secrets (SECRET_NAMES / SECRET_FOLDERS); with
     allow_root=False (a write, move or delete of the path itself) never a drive root, the home folder or Desktop /
     Documents / Downloads as a whole. Changes still ask the owner (confirm). UMAY_ALLOWED_DIRS set: only those folders."""
-    p = Path(os.path.expandvars(os.path.expanduser(path.strip().strip('"'))))
+    p = _home_fixed(Path(os.path.expandvars(os.path.expanduser(path.strip().strip('"')))))
     if not p.is_absolute():
         raise ToolError("Use an absolute path (e.g. C:\\Users\\...\\Documents\\file.txt)."
                         if WIDE else f"Use an absolute path inside one of the allowed folders: {_ALLOWED_TEXT}")
@@ -646,7 +661,8 @@ def _tool(name, description, properties, required):
     }
 
 
-_PATH_NOTE = (" Absolute paths only (any drive; Windows, program folders, AppData and secrets are closed)."
+_PATH_NOTE = (" Absolute paths only (any drive; Windows, program folders, AppData and secrets are closed). The user's "
+              "home folder is %USERPROFILE% (e.g. %USERPROFILE%\\Documents\\Projects); never guess the user name."
               if WIDE else f" Absolute paths only, inside: {_ALLOWED_TEXT}.")
 _CONFIRM_NOTE = " Asks the user first; if they decline, don't retry."
 

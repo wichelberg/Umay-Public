@@ -51,9 +51,31 @@ LOOKUP = 0.6
 ASK_LOOKUP = ("The state is a message a user sent to their desktop assistant. To answer it truthfully, does the "
               "assistant have to look something up on the web first: today's weather, the news, a price, a score, a "
               "release, what a person or company did lately, or another fact about the world it can't be sure of?")
-ASKS = re.compile(r"\?|^\W*(?:what|why|who|whom|whose|when|where|which|how|is|are|was|were|do|does|did|has|have|can|"
-                  r"could|will|would|should|tell me|explain|ne|neden|niye|kim|nerede|nas[ıi]l|ka[cç]|hangi)\b|"
-                  r"\bm[ıiuü]\b", re.IGNORECASE)
+# A polite request is a question too, wherever it stands: "Umay could you search ..." and "Shaun of the dead sounds
+# solid. Could you find it online ..." missed the lookup question (2026-11-19, 2026-11-23).
+ASKS = re.compile(r"\?|^\W*(?:umay\W+)?(?:what|why|who|whom|whose|when|where|which|how|is|are|was|were|do|does|did|"
+                  r"has|have|can|could|will|would|should|tell me|explain|ne|neden|niye|kim|nerede|nas[ıi]l|ka[cç]|"
+                  r"hangi)\b|\b(?:can|could|would|will)\s+you\b|\bm[ıiuü]\b", re.IGNORECASE)
+# A message that plainly asks for a web search is one, whatever d3 says: "I want a free private link dear. Search the
+# net for it." got none at 0.56 and the talker said it had no search tool (2026-11-23). 4 of 26 such messages in five
+# days got none. Only for a first "none": a search of the files, the mail, YouTube or Spotify is d3's to name, and
+# "let me look it up" is the owner doing it.
+SEARCH_ASKED = re.compile(
+    r"\b(?:search|google)\b(?!\s+(?:results?|history|bar|engine)\b)|\blook\s+(?:(?:it|this|that|them|these|those)\s+)?up\b|"
+    r"\b(?:find|get|check|see)\b[^.?!]{0,40}\b(?:online|on\s+the\s+(?:net|web|internet))\b|"
+    r"\b(?:on|in)\s+(?:the\s+)?(?:net|web|internet|reddit)\b|ara[sş]t[ıi]r|\binternet(?:te|ten)\b|\bgoogle'?la",
+    re.IGNORECASE)
+SEARCH_SELF = re.compile(r"\b(?:let me|i'?ll|i will|i'?m going to|i am going to)\s+(?:\w+\s+){0,2}"
+                         r"(?:look|search|google|find|check)\b", re.IGNORECASE)
+SEARCH_ELSEWHERE = re.compile(r"\b(?:inbox|gmail|outlook|memory|youtube|spotify)\b|\b(?:my|in|on|through|from|the)\s+"
+                              r"(?:the\s+|my\s+|this\s+)?(?:files?|folders?|documents?|downloads|desktop|drive|pc|"
+                              r"computer|e-?mails?|mails?|tabs?|playlists?)\b", re.IGNORECASE)
+
+
+def asks_search(text):
+    """The owner's own message asks for a web search in words (SEARCH_ASKED); never a plan step's prompt."""
+    return (not text.startswith(task_plan.STEP_START) and bool(SEARCH_ASKED.search(text))
+            and not SEARCH_SELF.search(text) and not SEARCH_ELSEWHERE.search(text))
 # Under this a first choice is no choice: the model just answers. Of d3's 99 tool choices on the test set none was
 # under 0.35 (3 of the 5 under 0.45 were right); "What was the task? I couldn't hear you." got call_owner at 0.32.
 DOUBT = 0.35
@@ -155,6 +177,8 @@ def choose(text, tools, done=(), before="", top=TOP):
     likely = (answer.get("probabilities") or {}).get(choice, answer.get("confidence"))
     if choice != NONE and not done and isinstance(likely, (int, float)) and likely < DOUBT:
         return None, likely, [n for n in criteria if n != NONE]
+    if choice == NONE and not done and SEARCH in names and asks_search(text):
+        return SEARCH, None, [n for n in criteria if n != NONE]
     if choice == NONE and not done and SEARCH in names and ASKS.search(text):
         needed = (npu.decide(text, {"lookup": {"type": "noul", "instructions": ASK_LOOKUP}}).get("lookup") or {}).get("noul")
         if isinstance(needed, (int, float)) and needed >= LOOKUP:

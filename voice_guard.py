@@ -4,7 +4,7 @@ Every check_seconds() (1 s through NVML since 2026-11-22, CHECK_SECONDS with nvi
 it reads the NVIDIA GPU and picks a mode (the always-on Inkling 2 Mini: stopped the moment a game starts, back a few
 seconds after it ends, UMAY_GUARD_CALM_SECONDS / UMAY_GUARD_FIRST_CALM_SECONDS):
 - game: something else keeps the GPU busy (>= UMAY_TTS_GPU_BUSY %, default 40, twice in a row),
-  the GPU is at UMAY_HEALTH_GPU_TEMP (default 87 °C) or hotter, or its memory is 95% full.
+  the GPU is at UMAY_HEALTH_GPU_TEMP (default 87 °C) or hotter, or its memory is 97% full (memory_full()).
   While our own models work (loading, answering, 5 s after) the load counts as ours, unless the VRAM
   beyond our models (OTHERS_GAME_MB) shows a big program too. Models load off the guard's thread, so
   readings go on while they load. Whisper, Chatterbox and the voice pack stop at once, even half
@@ -58,12 +58,16 @@ BUSY_SECONDS = 5              # others' load this long in a row is a game (UMAY_
 FIRST_CALM_SECONDS = 30       # after Umay starts (UMAY_GUARD_FIRST_CALM_SECONDS)
 CALM_SECONDS = 2 * 60         # after a game (UMAY_GUARD_CALM_SECONDS). The always-on Inkling: a few seconds, so the
 #                               model is back right after the game; a game still holding VRAM keeps it out by "fits"
-MEMORY_FULL = 0.95            # share of VRAM: step aside
+# Share of VRAM: step aside (UMAY_GUARD_MEMORY_FULL). 0.95 until 2026-11-23; then 0.97 (7.9 of 8.15 GB, the owner's "a bit
+# higher, with a safe margin"): the desktop apps were pinned to the AMD GPU (Windows' per-app GPU preference), so only
+# dwm (~150 MB, a monitor is on the RTX) and small things share the card with Inkling, and Inkling's -ub 384 takes 7.27 GB.
+MEMORY_FULL = 0.97
 MEMORY_ROOM = 0.90            # load only if the models fit under this share
 # The big model alone (llama backend: nothing else is loaded ahead beside it, Whisper on the NPU, Piper on the CPU) may
-# fill up to this share: Inkling 2 Mini as the owner runs it is 6.8 GB of the 8 GB card, which never fits under 90% with
-# the desktop's 0.2-0.5 GB. Still under MEMORY_FULL, so loading it is never a "game" by itself.
-BIG_MODEL_ROOM = 0.94
+# fill up to this share (UMAY_GUARD_BIG_ROOM): Inkling 2 Mini as the owner runs it is 6.8-7.0 GB of the 8 GB card, which
+# never fits under 90% with the desktop. Still under MEMORY_FULL, so loading it is never a "game" by itself. 0.94 until
+# 2026-11-23, moved up with MEMORY_FULL.
+BIG_MODEL_ROOM = 0.96
 COOL_MARGIN = 5               # °C below the temperature limit to load again
 # What each loaded model takes (measured: Whisper 1.22 GB, Chatterbox 2.73 GB with T3 in bf16, the local
 # qwen3.5:4b 3.7 GB at 4096 tokens: "llm" leaves room for its larger window). Piper runs on the CPU.
@@ -99,6 +103,17 @@ def _setting(name, default):
 
 def first_calm_seconds():
     return _setting("UMAY_GUARD_FIRST_CALM_SECONDS", FIRST_CALM_SECONDS)
+
+
+def memory_full():
+    """The share of VRAM that means "step aside" (UMAY_GUARD_MEMORY_FULL, else MEMORY_FULL); at most 0.99."""
+    return min(0.99, _setting("UMAY_GUARD_MEMORY_FULL", MEMORY_FULL))
+
+
+def big_model_room():
+    """The share the big model may fill when loaded ahead (UMAY_GUARD_BIG_ROOM, else BIG_MODEL_ROOM): always below
+    memory_full(), so loading it is never a game by itself."""
+    return min(_setting("UMAY_GUARD_BIG_ROOM", BIG_MODEL_ROOM), memory_full() - 0.01)
 
 
 def calm_seconds():
@@ -164,7 +179,7 @@ def step(state, reading, now, plugged, ours_busy, ours_mb, preload=True, need=No
     ours_only = ours_busy and reading.mem_used - ours_mb < OTHERS_GAME_MB
     others_busy = busy_limit > 0 and not ours_only and reading.util >= busy_limit
     state.hits = state.hits + 1 if others_busy else 0
-    if state.hits >= hits_needed or reading.temp >= temp_limit or reading.mem_used >= MEMORY_FULL * reading.mem_total:
+    if state.hits >= hits_needed or reading.temp >= temp_limit or reading.mem_used >= memory_full() * reading.mem_total:
         if state.mode != "game":
             state.calm_needed = calm_seconds()
         state.mode, state.calm_since = "game", None
@@ -286,7 +301,7 @@ def _rvc_on_gpu():
 def _make_room(reading):
     """VRAM full while the voice pack is on the GPU: it goes to the CPU first (frees ~2 GB at once,
     and it is the cheapest to bring back). Returns the reading to judge by."""
-    if reading is None or reading.mem_used < MEMORY_FULL * reading.mem_total or not _rvc_on_gpu():
+    if reading is None or reading.mem_used < memory_full() * reading.mem_total or not _rvc_on_gpu():
         return reading
     voice.voice_pack.off_the_gpu()
     _log(f"VRAM full: voice pack moved to the CPU for {voice.VoicePack.CPU_MINUTES} min ({reading})")
@@ -452,7 +467,7 @@ def _loop():
             # the big model not up: the room it needs is what it takes (7.2 GB for Inkling), not Ollama's 4 GB guess
             room_for = llm_mb or (llama_server.expected_vram_mb() if local_llm.llama() else 0)
             need = need_mb(voice.local_tts.on_gpu(), local_llm.on(), room_for, stt=not npu.asr_ready())
-            share = BIG_MODEL_ROOM if local_llm.llama() else MEMORY_ROOM
+            share = big_model_room() if local_llm.llama() else MEMORY_ROOM
             mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need, busy_hits(), share)
             if mode != before:
                 _log(f"{before} -> {mode} ({reading})")

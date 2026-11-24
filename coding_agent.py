@@ -9,9 +9,14 @@ finishes. The window and the voice (coding_mode.py) only start it and show what 
   nothing here goes into ai_assistant.TOOLS (d3's choices, the planner's catalog and the tool enum would change).
 - The window is 12k tokens (VRAM: coding_server): results are capped by Workspace, and once the conversation nears
   the window (`compact_at`) older rounds shrink to one line each (the last KEEP_ROUNDS stay whole).
+- The owner's conversation (coding_chat, 2026-11-24) comes in `history`: earlier tasks and answers, at most
+  coding_chat.BUDGET_TOKENS, inside the task's message. A question is answered in finish's message, no file changed.
 - Never silent: no coding model, a game holding the machine or a server that stops mid-task ends the task with a
   sentence, and whatever was already written stays in the journal for the owner to keep or undo.
 - The report the owner reads is what the journal says really changed, never the model's own words alone.
+- "ask" (2026-11-24, the owner's wish: like a Claude Code session asking on Telegram): one question to the owner when
+  the model can't go on without their choice; `ask(question)` (coding_mode: the window, Telegram while away) returns
+  the answer, or "" when none came; at most MAX_ASKS a task.
 """
 import json
 import re
@@ -27,8 +32,11 @@ ROOM_TOKENS = 1200         # kept free in the window beyond one action (the esti
 KEEP_ROUNDS = 4
 CHARS_PER_TOKEN = 3.2
 SAME_LIMIT = 3             # the same failing action this many times in a row ends the task
+MAX_ASKS = 3               # questions to the owner in one task
 
-ACTIONS = ["list_dir", "read_file", "search", "edit_file", "create_file", "run_tests", "finish"]
+ACTIONS = ["list_dir", "read_file", "search", "edit_file", "create_file", "run_tests", "ask", "finish"]
+NO_ANSWER = ("No answer from the owner. Go on with the safest choice and name it in the finish message, or, if a "
+             "wrong guess would do harm, finish now and put the question in the message.")
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -55,8 +63,11 @@ Actions:
 - edit_file: path, old, new. old is copied EXACTLY from read_file (without the line numbers), appears once in the file, and is replaced by new. Change as little as possible; keep the file's style and indentation.
 - create_file: path, new = the whole content.
 - run_tests: runs the folder's own tests; path = one test file (to run only yours), "." = all. Use it after your changes when the folder has tests, and fix what fails in your own code.
+- ask: message = one short question for the owner, only when you cannot go on without their choice (two ways that give them different results, a fact the code does not hold, a step that may break something). Never for what you can find in the folder. The answer comes back as the result.
 - finish: message = a short report for the owner, in the language the owner wrote the task in: what you did and what you did not.
 Paths are relative to the project root, which is "." (list_dir "." first; a path like "src/a.py", never starting with the folder's own name or a drive).
+The task may start with what was said earlier in this conversation, and may point at a place ("lines 12-30 of src/a.py"): read that place first.
+A question (what, why, how, which, where, explain, dependencies...) is answered, not acted on: read what you need, then finish with the answer in message (clear, with file and function names; a few short paragraphs at most) and change no file.
 Rules: look before you change (read the code you edit); never guess a file's content. Do ONLY what the task asks: do not fix other bugs, failing tests or style you happen to see; name them in the finish message instead. A test that fails in code you did not change is not yours: leave it and say so, and finish as soon as your own change is done and your own tests pass. A path refused as a secret or as outside the folder is final: do not look for a way around it, finish and say so. If something is not clear or not possible, finish and say so; do not invent. One file at a time; small edits."""
 
 
@@ -113,13 +124,17 @@ def compact(messages, limit=None):
 
 
 class Agent:
-    def __init__(self, workspace, task, post=None, on_step=None, stopped=None):
+    def __init__(self, workspace, task, post=None, on_step=None, stopped=None, history="", ask=None):
         """post(body) -> the decoded response (tests give one); on_step(text) is told each action in a line;
-        stopped() -> True ends the task between two rounds."""
-        self.ws, self.task = workspace, task
+        stopped() -> True ends the task between two rounds; history = the conversation so far (coding_chat.context),
+        put before the task in the same user message (the system prompt stays the one the server has cached);
+        ask(question) -> the owner's answer, "" when none came (None: nobody to ask)."""
+        self.ws, self.task, self.history = workspace, task, (history or "").strip()
         self._post = post or self._post_llama
         self._on_step = on_step or (lambda text: None)
         self._stopped = stopped or (lambda: False)
+        self._ask = ask
+        self.asks = 0
         self.summary = ""
         self.rounds = 0
         self._last_tests = None
@@ -136,7 +151,7 @@ class Agent:
         if not coding_server.available() and self._post == self._post_llama:
             return "The coding model is not set up (UMAY_CODING_MODEL / UMAY_CODING_EXE): I did nothing."
         messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": f"Task: {self.task}"}]
+                    {"role": "user", "content": (self.history + "\n\n" if self.history else "") + f"Task: {self.task}"}]
         last, repeats, unreadable, refused = None, 0, 0, 0
         while self.rounds < MAX_ROUNDS:
             if self._stopped():
@@ -180,7 +195,7 @@ class Agent:
                     self._last_tests = same
             self._on_step(self._line(name, action, failed))
             signature = (name, action.get("path"), action.get("old"), action.get("query"), action.get("start_line"),
-                         action.get("end_line"), same[:300])
+                         action.get("end_line"), action.get("message") if name == "ask" else None, same[:300])
             repeats = repeats + 1 if signature == last else 1     # the same action with the same answer, again and again
             refused += 1 if failed and REFUSED.search(result) else 0   # a secret / outside path asked for again and again
             if refused >= REFUSED_LIMIT:
@@ -195,8 +210,23 @@ class Agent:
                          {"role": "user", "content": ("Error: " if failed else "Result:\n") + result}]
         return f"The task took more than {MAX_ROUNDS} steps; it is unfinished."
 
+    def _question(self, question):
+        """The ask action: (result, failed)."""
+        question = " ".join(str(question or "").split())
+        if not question:
+            return "ask needs the question in message.", True
+        if self._ask is None:
+            return NO_ANSWER, False
+        if self.asks >= MAX_ASKS:
+            return f"You already asked {MAX_ASKS} questions in this task: decide yourself, or finish and say what is open.", True
+        self.asks += 1
+        answer = (self._ask(question[:500]) or "").strip()
+        return (f"The owner answered: {answer}" if answer else NO_ANSWER), False
+
     def _do(self, name, a):
         ws = self.ws
+        if name == "ask":
+            return self._question(a.get("message"))
         try:
             if name == "list_dir":
                 return ws.list_dir(a.get("path") or "."), False
@@ -218,6 +248,8 @@ class Agent:
 
     @staticmethod
     def _line(name, a, failed):
+        if name == "ask":
+            return f"ask: {' '.join(str(a.get('message') or '').split())[:200]}" + (" (failed)" if failed else "")
         where = a.get("path") or a.get("query") or ""
         if name == "read_file" and a.get("start_line"):
             where += f" {a.get('start_line')}-{a.get('end_line') or ''}"

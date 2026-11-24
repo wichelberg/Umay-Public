@@ -60,6 +60,7 @@ import screen_tools
 import sleep_mode
 import spotify_tools
 import steam_tools
+import style
 import system_tools
 import task_plan
 import tool_pick
@@ -188,7 +189,8 @@ else:
                  "local": False, "picks": False, "sees": True}
 # "picks" (UMAY_TOOL_CHOICE=npu, local_llm.picks): the model never sees the tool list. The NPU's decision model
 # names each tool, this model writes its arguments and speaks (_picked_loop), so its prompt is about answering
-# from results, not about which tool to call.
+# from results, not about which tool to call. Told nothing ran, the talker said "I don't have a search tool here"
+# (twice, 2026-11-23) and, after a tab opened, "Let me check what tabs are already open" and stopped.
 PICKED_HINTS = (
     "Always reply in English, whatever language the user writes in. You don't run tools yourself: when the user's "
     "message needed one, it has already run, and its result is in the conversation in [square brackets]. Say what "
@@ -199,7 +201,10 @@ PICKED_HINTS = (
     "guess. The same for the world: the weather, the news, a price, what someone did lately are only known when "
     "a result holds them; without one, say you haven't looked it up. A result about something else than what was "
     "asked (another year, other people, another place) is not the answer: say the search didn't find it, never "
-    "give it as if it were. Don't name your tools or their settings. No "
+    "give it as if it were. Never say you have no tools or can't search the web, open a page or an app: you can, "
+    "the user only has to ask. Your reply ends your turn: "
+    "never promise a next step (\"let me check\", \"I'll look\"); say what was done, or offer to do it if they want. "
+    "Don't name your tools or their settings. No "
     "emoji. You can't send mail: you open a draft and the user "
     "presses Send. You have no way to save to memory yourself: never say you added, saved, noted or recorded "
     "something. Say instead that you will learn it when the conversation ends (saying goodbye makes it now)."
@@ -587,7 +592,9 @@ def _system_prompt(mode):
     system prompt it changes every minute and the server's prompt cache is lost from there on, so the whole
     ~2,500-token request was read again (the 35B: 60-125 tokens/s, 20-24 s a turn, 2026-11-16)."""
     clock = "" if mode["local"] else _clock() + "\n"
-    return f"{mode['system']}\n\n{clock}{LANGUAGE_RULE}" if mode["system"] else f"{clock}{LANGUAGE_RULE}"
+    rules = style.layer()   # the owner's approved style rules (style.py): the same from one request to the next
+    system = "\n\n".join(filter(None, [mode["system"], rules]))
+    return f"{system}\n\n{clock}{LANGUAGE_RULE}" if system else f"{clock}{LANGUAGE_RULE}"
 
 
 def _tools(mode, tools=None):
@@ -639,6 +646,21 @@ def _reply_thinking(mode):
     except ValueError:
         budget = SIMPLE_THINK_BUDGET
     return llama_server.think_field(budget)
+
+
+REPLY_TOKENS = 1200   # a reply or a plan step's turn, thinking included: ~65 s at Inkling's ~19 tokens/s, inside _post's
+#                       120 s. 2026-11-23 a step ran on to 2,159 tokens with no cap and the owner heard "Read timed out".
+
+
+def _reply_cap(mode):
+    """The big local model's replies get a token cap (UMAY_REPLY_TOKENS, else REPLY_TOKENS): a runaway answer ends cut
+    (finish_reason "length") instead of as a timeout error."""
+    if not (mode["local"] and local_llm.llama()):
+        return {}
+    try:
+        return {"max_tokens": max(256, int(os.environ.get("UMAY_REPLY_TOKENS", "").strip() or REPLY_TOKENS))}
+    except ValueError:
+        return {"max_tokens": REPLY_TOKENS}
 
 
 NPU_DROPS = ("reasoning_effort", "thinking_budget_tokens")   # fields the NPU's server may refuse
@@ -752,7 +774,7 @@ def _openai_compat_request(mode, messages, tools=None):
         "messages": [{"role": "system", "content": _system_prompt(mode)}]
         + (_flat(sent, mode.get("sees", True)) if mode.get("picks") else sent),
         **({"tools": schemas} if schemas else {}),
-        **_request_extras(mode), **_reply_thinking(mode),
+        **_request_extras(mode), **_reply_thinking(mode), **_reply_cap(mode),
     }, timeout=60)
     response.raise_for_status()
     data = response.json()
@@ -1006,6 +1028,12 @@ def _send_message(chat, user_text, source="other"):
         credit_log.note_tool("gmail_list")
         messages.append({"role": "assistant", "content": answer})
         return answer
+    mail_action = gmail_tools.follow_up(user_text)
+    if mail_action:  # "delete it" right after a mail was told: d3 sent it to delete_path (2026-11-23)
+        answer = gmail_tools.do_follow_up(mail_action)
+        credit_log.note_tool(gmail_tools.FOLLOW_TOOLS[mail_action])
+        messages.append({"role": "assistant", "content": answer})
+        return answer
     # "add Apple to the markets", then "follow Nvidia in the news" (whose "unfollow X" needs no "news"): the same
     market, follow = markets_follow.asked(user_text), None
     if market is None:
@@ -1040,7 +1068,8 @@ def _send_message(chat, user_text, source="other"):
         answer = spotify_tools.spoken(spotify_tools.spotify(**music))
         messages.append({"role": "assistant", "content": answer})
         return answer
-    # Shadow only (router.py): what layer 1 would have done is logged next to what the model does; nothing runs.
+    # router.py: what layer 1 would have done is logged next to what the model does; with UMAY_ROUTER=on its LIVE
+    # actions (video fullscreen / play / pause, open or close an app, lock, YouTube) run below with no model call.
     route = router.route(user_text)
     note = window_tools.open_app_note(user_text)
     if note:  # "in the Umay Test App ...": the 4b made up a website for it (2026-11-06)
@@ -1057,7 +1086,13 @@ def _send_message(chat, user_text, source="other"):
     heavy_model.new_request()  # its call budget (plan 21) starts over
     run = {"cost": 0.0}
     before = hud.current()  # the box, a spoken turn or nothing (Telegram): back to it at the end
+    results = None
     try:
+        actions = None if tools is not None or chat.get("pending_plan") else router.live(route)
+        if actions:  # layer 1: one sure command ("close Spotify", "unpause the video") runs at once
+            results = []   # filled as each tool answers: the log has them even if the model's telling fails
+            answer = _run_locally(chat, messages, actions, called, run, results)
+            return answer
         planned = None if tools is not None else _planned(chat, user_text, source, called, run)
         if planned is not None:  # a multi-step request, done as a plan (task_plan)
             answer = planned
@@ -1075,11 +1110,42 @@ def _send_message(chat, user_text, source="other"):
         _drop_images(messages)
         if run["cost"]:
             _message_costs.append(run["cost"])
-        router.log(route, source, called, time.monotonic() - started, answer)
+        router.log(route, source, called, time.monotonic() - started, answer, results)
         # Shadow only too (tool_pick.py): what the NPU's decision model would have called first. For the messages
         # the router logs (so UMAY_ROUTER=off, and a test that mocks the router, stop both) that had every tool.
-        if route is not None and tools is None and not MODES[chat["mode"]].get("picks"):  # not when it chooses for real
+        if route is not None and tools is None and results is None and not MODES[chat["mode"]].get("picks"):
             tool_pick.shadow(router.owner_text(user_text), source, called, TOOLS)
+
+
+def _run_locally(chat, messages, actions, called, run, results):
+    """Layer 1 (router.live, UMAY_ROUTER=on): the router's actions go through the model's own tool path
+    (`_run_calls`: confirmations, strict mode, the memory's tool notes), written into the history the way
+    `_picked_loop` writes its calls, with no model call. Returns the answer; the tools' answers go into `results`.
+    All worked: a short fixed answer. The owner said no: one too. Anything else stops there and the model tells it,
+    with no tool to call: never a retry (2026-11-18 a launch that wanted admin rights ended in 118 s of clicks)."""
+    done = []
+    for name, args in actions:
+        call = {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+        messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        _, texts = _run_calls(messages, [call], called)
+        results.append(texts[0])
+        done.append((name, args, texts[0]))
+        if not router.succeeded(name, texts[0]):
+            break
+    if len(results) == len(actions) and all(router.succeeded(n, r) for (n, _), r in zip(actions, results)):
+        name, args = actions[-1]
+        if name == "search_youtube":  # the numbered list stays: "open the second one" comes next
+            answer = i18n.get(_language, "router_youtube", query=args.get("query", "")) + \
+                "\n" + results[-1].split("\n", 1)[-1]
+        else:
+            answer = i18n.get(_language, "router_done")
+    elif results[-1] == pc_tools._declined():
+        answer = i18n.get(_language, "router_declined")
+    else:
+        return _say(_mode_for(chat, None), messages, run, "", done)
+    messages.append({"role": "assistant", "content": answer})
+    return answer
 
 
 def _tool_loop(mode, messages, rounds, called, run, tools=None):
@@ -1181,6 +1247,10 @@ BEFORE_CHARS = 900
 # Nothing chose a tool (the NPU's server is down): the model must not act as if one had run.
 TOOLS_DOWN = ("\n(Your tools can't be reached right now. If this message asks you to do or look up something, say "
               "you can't right now and that they should try again in a moment. Otherwise just answer.)")
+# The tool was chosen but its details (a path, a name) couldn't be written: not "the tools are down" (2026-11-23 the
+# owner heard "my tools aren't reachable" twice for this).
+ARGS_FAILED = ("\n(You started to do this but couldn't work out the details, so nothing was done. Say that in one "
+               "short sentence and ask them to say it again with the exact name or place.)")
 SEE_PROMPT = ("Read the image file {image}. It is a screenshot of the owner's PC. An assistant that can't see it has "
               "to work from your words: say which app and window is in front, the text on it that matters, and the "
               "buttons, fields, tabs and links by their labels, in at most 150 words of plain text. What the "
@@ -1197,6 +1267,38 @@ def _before(messages, chars=BEFORE_CHARS):
                 and not content.startswith(SUMMARY_PREFIX):
             lines.append(f"{'Owner' if m['role'] == 'user' else 'Umay'}: {' '.join(content.split())[:400]}")
     return "\n".join(lines)[-chars:]
+
+
+ARGS_RETRY_THINK_BUDGET = 128   # the second try's thinking budget (the server's default, plans use it)
+# Inkling sometimes thinks on past its budget and never answers (9 of 108 argument requests, 2026-11-22..24): all
+# ARGS_TOKENS at ~17 tokens/s is 41 s lost, twice with the retry ("Open ITVX on OperaGX": 86 s, then nothing). A tool
+# whose arguments are all short (a link, a name, a path: ~60 tokens with the thinking) gets ARGS_TOKENS_SHORT, so a
+# runaway costs ~12 s; the retry is warmer than temperature 0, which can walk the same loop again.
+ARGS_TOKENS_SHORT = 200
+ARGS_RETRY_TEMPERATURE = 0.4
+SHORT_FIELDS = {"path", "name", "which", "query", "url", "folder", "at", "chat", "to", "cc", "subject", "pattern",
+                "source", "destination", "app_id", "target", "photos_folder", "project", "playlist", "device", "phone",
+                "ref", "monitor", "app"}
+
+
+def _args_tokens(schema):
+    """ARGS_TOKENS_SHORT when every argument is a number, a yes/no, a choice or a short string (SHORT_FIELDS)."""
+    for name, prop in (schema.get("properties") or {}).items():
+        kind = prop.get("type")
+        if kind in ("array", "object") or (kind in ("string", None) and "enum" not in prop and name not in SHORT_FIELDS):
+            return ARGS_TOKENS
+    return ARGS_TOKENS_SHORT
+
+
+def _args_answer(mode, body, run):
+    """(the answer's text, finish_reason) of one argument request."""
+    response = _call_with_retry(lambda: _post(mode, body, timeout=60))
+    response.raise_for_status()
+    data = response.json()
+    credit_log.record(mode["model"], data.get("usage"))
+    run["cost"] += float((data.get("usage") or {}).get("cost") or 0)
+    choice = data["choices"][0]
+    return choice["message"].get("content") or "", choice.get("finish_reason")
 
 
 def _arguments(mode, tool, request, before, done, run):
@@ -1220,16 +1322,19 @@ def _arguments(mode, tool, request, before, done, run):
     parts.append(f"The tool to call now: {fn['name']}\nWhat it does: {fn.get('description', '')}\n"
                  f"Its parameters: {json.dumps(schema, ensure_ascii=False)}")
     parts.append(f"Now: {now:%Y-%m-%d %H:%M} ({now:%A}).")
-    body = {"model": mode["model"], "temperature": 0, "max_tokens": ARGS_TOKENS,
+    body = {"model": mode["model"], "temperature": 0, "max_tokens": _args_tokens(schema),
             "messages": [{"role": "system", "content": ARGS_SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "arguments", "schema": schema}},
             **_request_extras(mode), **_args_thinking(mode)}
-    response = _call_with_retry(lambda: _post(mode, body, timeout=60))
-    response.raise_for_status()
-    data = response.json()
-    credit_log.record(mode["model"], data.get("usage"))
-    run["cost"] += float((data.get("usage") or {}).get("cost") or 0)
-    text = data["choices"][0]["message"].get("content") or ""
+    text, finish = _args_answer(mode, body, run)
+    if "{" not in text and finish == "length" and _args_thinking(mode):
+        # 2026-11-23, twice: Inkling spent all ARGS_TOKENS (41 s) and wrote no answer with the 16-token thinking budget;
+        # one more try with the server's own budget instead of telling the owner the tools are down
+        tool_pick.note_pick(text=request[:300], round=0, tool=fn["name"], p=None, seconds=0, args_seconds=0,
+                            error="arguments: empty after the token cap, asked again with more thinking")
+        body = {**body, **llama_server.think_field(ARGS_RETRY_THINK_BUDGET), "temperature": ARGS_RETRY_TEMPERATURE,
+                "max_tokens": body["max_tokens"] + ARGS_RETRY_THINK_BUDGET}
+        text, finish = _args_answer(mode, body, run)
     try:
         args = json.loads(text[text.index("{"):text.rindex("}") + 1])
     except ValueError:
@@ -1409,7 +1514,8 @@ def _picked_loop(mode, messages, rounds, called, run, tools=None):
                             seconds=round(chose - began, 2), args_seconds=round(time.monotonic() - chose, 2),
                             **({"error": error} if error else {}), **({"repeat": True} if repeat else {}))
         if args is None or repeat:
-            return _say(mode, messages, run, TOOLS_DOWN if error and not done else "", done)
+            down = (ARGS_FAILED if error.startswith("arguments") else TOOLS_DOWN) if error and not done else ""
+            return _say(mode, messages, run, down, done)
         call = {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
         messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
@@ -1764,8 +1870,8 @@ def reach_out(text, hint=""):
 
 
 def persona():
-    """Her persona (personality.md), for what she says on her own (companion.py)."""
-    return _load_personality()
+    """Her persona (personality.md) and the owner's approved style rules, for what she says on her own (companion.py)."""
+    return "\n\n".join(filter(None, [_load_personality(), style.layer()]))
 
 
 def toggle_hud():

@@ -25,12 +25,15 @@ import ai_assistant
 import always_yes
 import calls
 import claude_bridge
+import coding_mode
 import companion
 import eyes
 import i18n
 import memory_cortex
 import pc_tools
 import screen_tools
+import style
+import trait
 import system_tools
 import voice
 import voice_data
@@ -45,6 +48,31 @@ CALL_COMMANDS = ("/ara", "/call")
 CREDIT_COMMANDS = ("/kredi", "/credits")
 QUIET_COMMANDS = ("/sessiz", "/quiet")  # no calls until the morning (companion.mute); "/sessiz 3": 3 hours
 QUIET_OFF = ("kapat", "off", "aç", "ac", "bitir", "stop")
+HELP_COMMANDS = ("/help", "/yardim", "/yardım", "/komutlar", "/commands")
+# /help's fixed reply (no model). Keep it in step with the commands in _handle, claude_comm's and README's table.
+HELP_TEXT = """Commands (no model needed for these):
+
+Talking
+/z <message>  always to me, even while a Claude Code session waits (/h works too)
+/yeni (/new)  a fresh conversation
+/c <task>  hands the task to Claude Code, sends back its result
+/status  waiting Claude Code sessions, and whether I'm listening
+
+PC
+/ss (/ekran)  a screenshot
+/kamera (/camera)  a photo from the laptop's camera
+/iptal (/cancel)  cancels a planned shutdown
+/ara (/call)  I call you
+/sessiz (/quiet)  no calls until the morning; /sessiz 3 for 3 hours; /sessiz kapat to undo
+/kredi (/credits)  OpenRouter credit left
+
+Me
+/tarz (/style)  my style rules; /tarz öner sends proposals now; /tarz sil 2 or /tarz sil hepsi removes
+/kisilik <word> (/trait)  a personality I read up on and take on slowly, with your Keep / No
+/kisilik  how far I got and what you kept; /kisilik öner proposals now; /kisilik sil <word> forgets it
+/onaylar (/approvals)  the "always yes" answers; /onaylar sil 2 or /onaylar sil hepsi removes
+
+While a Claude Code session waits for an answer, a plain message goes to it: put /z first (/z /help)."""
 
 
 def quiet_command(text):
@@ -148,6 +176,8 @@ def _read_inbox(inbox, seen, deliver=True):
                 pending["ok"] = "always" if answer == "always" else answer == "yes"
                 pending["answered"] = True  # the router already took the buttons off
                 pending["event"].set()
+            else:   # a restart or a wait that ended forgot it (e.g. coding mode's Keep / Undo): the router's "✓" must not mislead
+                send("That button has expired (I restarted or stopped waiting), so it did nothing.")
         elif entry.get("text") or entry.get("voice"):
             _inbox.put(entry)
     return len(lines)
@@ -330,7 +360,9 @@ def _work_loop(comm, backend):
 def _handle(comm, backend, text):
     _log(f"{ai_assistant.USER_NAME} (Telegram)", text)
     label = None
-    if text.lower() in RESET_COMMANDS:
+    if text.strip().split("@")[0].lower() in HELP_COMMANDS:
+        reply = HELP_TEXT
+    elif text.lower() in RESET_COMMANDS:
         _chat["messages"] = None
         claude_bridge.reset()
         reply = i18n.get(LANGUAGE, "telegram_new_chat")
@@ -355,6 +387,12 @@ def _handle(comm, backend, text):
         words = text.split()
         reply = (always_yes.forget(words[2]) if len(words) >= 3 and words[1].lower() in ("sil", "remove", "delete")
                  else always_yes.listing())
+    elif text.split()[:1] and text.split()[0].lower() in trait.NAMES:
+        reply = trait.command(text)
+    elif style.command(text):
+        action, which = style.command(text)
+        reply = (style.forget(which) if action == "remove" else companion.propose_style() if action == "propose"
+                 else style.listing())
     elif quiet_command(text):
         action, hours = quiet_command(text)
         if action == "off":
@@ -366,6 +404,8 @@ def _handle(comm, backend, text):
     elif text.lower().startswith(CLAUDE_PREFIX) and text[len(CLAUDE_PREFIX):][:1] in ("", " ", "\n"):
         reply = _ask_claude_code(backend, text[len(CLAUDE_PREFIX):].strip())
         label = "Claude Code"
+    elif passed := coding_mode.telegram_answer(text):    # the coding model's question waits here: this is the answer
+        reply = passed
     else:
         chat = _current_chat()
         hint = chat.pop("hint", "")  # ask_with_buttons(hint=...): for this answer only

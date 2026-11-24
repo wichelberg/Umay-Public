@@ -250,8 +250,19 @@ class _Worker:
                     self._stop_locked()
 
 
+SPELLED = re.compile(r"\b[A-Za-z](?:-[A-Za-z]){2,}\b")
+
+
+def _joined(m):
+    """"C-L-A-U-D-E-A" -> "Claudea": a name spelled out letter by letter, as Whisper writes it (2026-11-23)."""
+    word = m.group(0).replace("-", "")
+    return word[0].upper() + word[1:].lower()
+
+
 def _fix_heard(text):
-    """Names Whisper keeps mishearing, put right. UMAY_STT_FIXES: "Keizo:SomeStreamer; Feichelberg:Wichelberg", whole words."""
+    """Names Whisper keeps mishearing, put right. UMAY_STT_FIXES: "Keizo:SomeStreamer; Feichelberg:Wichelberg", whole words.
+    A name spelled letter by letter ("C-L-A-U-D-E-A") becomes one word ("Claudea")."""
+    text = SPELLED.sub(_joined, text or "")
     for pair in _env("UMAY_STT_FIXES", "").split(";"):
         wrong, _, right = pair.partition(":")
         if wrong.strip() and right.strip():

@@ -70,7 +70,8 @@ GROUPS = [
      "window_control", "read_screen_text"},
     {"media_key", "set_volume", "spotify", "control_video"},
     {"whatsapp_chats", "whatsapp_messages", "send_whatsapp_file", "call_owner"},
-    {"gmail_list", "gmail_read", "gmail_reply", "gmail_send"},
+    {"gmail_list", "gmail_read", "gmail_reply", "gmail_send", "gmail_archive", "gmail_delete", "gmail_open",
+     "gmail_mark_read"},
     {"find_applications", "launch_application", "list_open_apps", "window_control", "close_app", "list_processes",
      "end_process", "open_in_vscode", "open_terminal", "run_python", "list_runs", "stop_run"},
     {"list_alarms", "add_reminder", "set_alarm_active", "delete_alarm", "add_to_calendar", "plan_day",
@@ -314,11 +315,14 @@ def results_text(results):
     return "\n".join(f"Step {i}: {r}" for i, r in enumerate(results, 1)) or "(nothing yet)"
 
 
+STEP_START = "You are doing one step of a plan"   # how a step's prompt begins (tool_pick tells it from the owner's words)
+
+
 def step_prompt(request, steps, index, results):
     """What the 4b sees for step `index` (0-based)."""
     step = steps[index]
     last = index == len(steps) - 1
-    return (f"You are doing one step of a plan for the user's request.\n"
+    return (f"{STEP_START} for the user's request.\n"
             f"Request: {request}\n"
             f"Plan:\n{plan_text(steps)}\n"
             f"Done so far:\n{results_text(results)}\n\n"

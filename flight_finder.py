@@ -40,6 +40,9 @@ MIN_LAYOVER = 60
 MAX_LAYOVER = 300
 HUBS = ("IST", "SAW", "FRA", "MUC", "VIE")
 LOAD_WAIT = 8          # seconds for Google Flights to draw its results after the page loaded
+RESULT_WAIT = 25       # seconds the hidden browser waits for result lines on one day
+EMPTY_RETRIES = 1      # a day read with 0 flights is tried again this many times before it counts as unread
+EMPTY_PAUSE = 4        # seconds before that second try
 READ_PARTS = 4
 NEED_EXTENSION = (1, 5)  # openBackground
 
@@ -422,11 +425,15 @@ class Hidden:
                     button.first.click()
                     break
             page.wait_for_load_state("domcontentloaded", timeout=45000)
-        try:
-            page.wait_for_selector("text=/\\d+ results? returned|Top flights|Best departing|No results/", timeout=30000)
-        except Exception:
-            pass
-        time.sleep(2)
+        # wait for the result LINES themselves: a heading ("Top flights") shows before the list is drawn, and on
+        # 2026-11-23 half the days were read empty that way (3 s a day, 0 flights)
+        text, end = "", time.time() + RESULT_WAIT
+        while time.time() < end:
+            text = page.inner_text("body")
+            if RESULT.search(" ".join(text.replace("\xa0", " ").split())) or re.search(r"\bNo results\b", text):
+                break
+            time.sleep(1)
+        time.sleep(2)  # the rest of the list (Other flights) is drawn a moment later
         text = page.inner_text("body")
         if re.search(r"unusual traffic|not a robot|captcha", text, re.I):
             raise RuntimeError(ROBOT)
@@ -462,6 +469,8 @@ def run(text, tell, fetch=None, ask=None, today=None, browser=None):
     except ValueError as e:
         tell(str(e))
         return None
+    want = _carry_dates(want, text)
+    _last.update(at=time.time(), days=list(want["days"]))
     _log(f"search: {want['origin']} -> {want['destination']}, {want['days'][0]} .. {want['days'][-1]}")
     if fetch is None:
         try:
@@ -489,8 +498,16 @@ def _search(want, tell, fetch):
     flights, failed, why = [], [], ""
     for day in want["days"]:
         try:
-            got = parse_results(fetch(want["origin"], want["destination"], day), day)
-            _log(f"{day}: {len(got)} flights read")
+            for attempt in range(EMPTY_RETRIES + 1):
+                got = parse_results(fetch(want["origin"], want["destination"], day), day)
+                _log(f"{day}: {len(got)} flights read" + (f" (try {attempt + 1})" if attempt else ""))
+                if got:
+                    break
+                if attempt < EMPTY_RETRIES:
+                    time.sleep(EMPTY_PAUSE)
+            if not got:  # nothing twice: not "no flights" but a page that wasn't read, and the list must say so
+                failed.append(day)
+                continue
             flights += got
         except Exception as e:
             failed.append(day)
@@ -524,12 +541,39 @@ DESTINATION = re.compile(r"\bto\s+[A-ZÇĞİÖŞÜ][\wçğıöşü-]+|\b[A-ZÇĞ
 NOT_A_SEARCH = re.compile(r"\b(?:delayed|cancel\w*|crash\w*|news|mode|simulator|status|rötar\w*|iptal|kaza\w*)\b", re.I)
 
 
-def asked(text):
+ROUTE = re.compile(r"\bfrom\s+(?:[A-ZÇĞİÖŞÜ][\wçğıöşü-]*\s+){1,3}to\s+[A-ZÇĞİÖŞÜ]")
+AIRPORT_WORDS = re.compile(r"\b(?:airport|havalimanı|havaalanı)\b", re.I)
+GROUND = re.compile(r"\b(?:taxi|cab|uber|bus|train|tube|metro|drive|driving|walk\w*|directions?|otobüs|taksi|tren|yürü\w*)\b", re.I)
+RECENT_MINUTES = 60   # a search this recent makes "search from X to Y" a flight search, and keeps its dates
+RELATIVE_DATE = re.compile(r"\b(?:today|tomorrow|tonight|week\w*|month\w*|next|this|bugün|yarın|hafta\w*|ay|gelecek|önümüzdeki)\b", re.I)
+_last = {"at": 0.0, "days": []}
+
+
+def _recent(now=None):
+    return ((time.time() if now is None else now) - _last["at"]) < RECENT_MINUTES * 60
+
+
+def asked(text, now=None):
     """True when the owner plainly asks for flights to a place (handled before the model): a flight word, a wish
-    ("find", "want", "after", "istiyorum") and a destination ("to Rome", "Roma'ya"); not a flight's news or status."""
+    ("find", "want", "after", "istiyorum") and a destination ("to Rome", "Roma'ya"); not a flight's news or status.
+    Also "search from Berlin Airport to Rome" (2026-11-23: no flight word, so the model web-searched and made up
+    an answer): a route "from X to Y" with an airport named, or any route within RECENT_MINUTES of a flight search;
+    never a taxi, a train or a drive."""
     text = text or ""
-    return bool(FLIGHT_WORDS.search(text) and WANT_WORDS.search(text) and DESTINATION.search(text)
-                and not NOT_A_SEARCH.search(text))
+    if NOT_A_SEARCH.search(text):
+        return False
+    if FLIGHT_WORDS.search(text) and WANT_WORDS.search(text) and DESTINATION.search(text):
+        return True
+    return bool(ROUTE.search(text) and WANT_WORDS.search(text) and not GROUND.search(text)
+                and (AIRPORT_WORDS.search(text) or _recent(now)))
+
+
+def _carry_dates(want, text, now=None):
+    """A follow-up with no dates in its words ("also from Berlin") searches the days of the search before it."""
+    if _recent(now) and _last["days"] and not dates_in(text) and not RELATIVE_DATE.search(text):
+        _log("no dates in the words: the days of the search before")
+        want["days"] = list(_last["days"])
+    return want
 
 
 _job = {"thread": None}
@@ -544,8 +588,13 @@ def tell(text):
     except Exception as e:
         _log(f"telegram: {type(e).__name__}: {e}")
     first = text.split("\n")
-    short = (f"The flight search is done. {first[1].split(' — ')[0] if len(first) > 1 else first[0]} is the cheapest "
-             f"sensible one; the whole list is on Telegram.") if len(first) > 1 else first[0]
+    # the best flight whole (price, day, times, airline, stops): asked "when is that?" the companion must know
+    # (2026-11-23 it had only the price and said it had no date)
+    top = re.sub(r"^\d+\.\s*", "", first[1]) if len(first) > 1 else ""
+    unread = re.search(r"(\d+) days? couldn't be read", text)
+    short = (f"The flight search is done. The cheapest sensible one is {top}. "
+             + (f"{unread.group(1)} days couldn't be read, so a cheaper one may hide there. " if unread else "")
+             + "The whole list is on Telegram.") if top else first[0]
     try:
         import companion
         if not companion.tell(short, "important", "flights"):
@@ -561,5 +610,5 @@ def start(text, tell=tell):
         return "I'm already looking for flights; I'll send that list first."
     _job["thread"] = threading.Thread(target=run, args=(text, tell), name="flight-finder", daemon=True)
     _job["thread"].start()
-    return ("Looking for flights now, dear: I'll check each day in Opera in the background and send you the cheapest "
+    return ("Looking for flights now, dear: I'll check each day in the background and send you the cheapest "
             "sensible ones in a few minutes.")
