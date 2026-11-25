@@ -92,11 +92,12 @@ def level_of(text, asked=False, npu_judge=None, local_judge=None):
         return "important", f"no judge ({first}; local: {type(e).__name__}: {str(e)[:80]})"
 
 
-def report(fact, source, asked=False, tell=None, fallback=None, judge=None, skip_notable=False, away=None):
+def report(fact, source, asked=False, tell=None, fallback=None, judge=None, skip_notable=False, away=None, ref=None):
     """Tells the owner `fact` (one plain English sentence) the way its importance says. Returns the level.
     skip_notable: a "notable" one isn't told at all, at the PC either (a mail: not every newsletter aloud).
     A "notable" one while the owner is away goes into the away digest (told in one go when they are back) instead
     of being dropped; an "important" one there is counted ("2 more I sent you on Telegram").
+    ref: what the fact is about (a mail's UID), kept with a digest item so "open it" works once the digest is told.
     tell(fact, level, kind) / fallback(text) / judge(text, asked) -> (level, why) / away() -> bool: tests give theirs."""
     level, why = (judge or level_of)(fact, asked)
     is_away = (away or _away)()
@@ -104,10 +105,10 @@ def report(fact, source, asked=False, tell=None, fallback=None, judge=None, skip
     _log(f"{source}: {level} ({why}){' kept for the digest' if kept else ' not told' if skip_notable and level == 'notable' else ''}: "
          f"{fact if source != 'gmail' else fact[:80] + '...'}")
     if kept:
-        keep(fact, source)
+        keep(fact, source, ref=ref)
         return level
     if level == "important" and is_away:
-        keep(fact, source, told=True)
+        keep(fact, source, told=True, ref=ref)
     if skip_notable and level == "notable":
         return level
     if tell is None:
@@ -155,11 +156,14 @@ def _load_digest():
         return []
 
 
-def keep(fact, source, told=False, now=None):
+def keep(fact, source, told=False, now=None, ref=None):
     """Into the away digest (a file: a restart doesn't lose it). told: it went to Telegram already (only counted)."""
     with _digest_lock:
         items = _load_digest()
-        items.append({"at": now or time.time(), "source": source, "fact": fact[:300], "told": told})
+        item = {"at": now or time.time(), "source": source, "fact": fact[:300], "told": told}
+        if ref is not None:
+            item["ref"] = ref
+        items.append(item)
         try:
             _digest_path().write_text(json.dumps(items[-200:], ensure_ascii=False), encoding="utf-8")
         except OSError:
@@ -205,7 +209,21 @@ def digest_text(items):
     return text.strip()
 
 
-def _watch_return(tell=None, away=None, sleep=time.sleep):
+def told_mail(items, remember=None):
+    """The one mail a digest names becomes "it" from now on (gmail_tools' LAST_MINUTES start when it is told, not when
+    it came: 2026-11-25 a mail kept at 20:57 and told at 21:37 was too old for "open the mail", and Umay looped on
+    "let me list the mails first"). Two or more named mails: none, "it" would be a guess. Returns the UID or None."""
+    refs = [i["ref"] for i in items if i.get("source") == "gmail" and not i.get("told") and i.get("ref") is not None]
+    if len(refs) != 1:
+        return None
+    if remember is None:
+        import gmail_tools
+        remember = gmail_tools._remember
+    remember(refs[0])
+    return refs[0]
+
+
+def _watch_return(tell=None, away=None, sleep=time.sleep, remember=None):
     """Tells the digest once the owner is back (away -> at the PC)."""
     was_away = (away or _away)()
     while True:
@@ -213,8 +231,13 @@ def _watch_return(tell=None, away=None, sleep=time.sleep):
         try:
             now_away = (away or _away)()
             if was_away and not now_away:
-                text = digest_text(take())
+                items = take()
+                text = digest_text(items)
                 if text:
+                    try:
+                        told_mail(items, remember)
+                    except Exception as e:
+                        _log(f"digest mail ref: {type(e).__name__}: {e}")
                     _log(f"digest told: {text[:200]}")
                     if tell is None:
                         import companion

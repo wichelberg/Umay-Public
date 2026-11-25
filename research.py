@@ -596,6 +596,7 @@ def _remember(job, findings, summary):
         n = topic_research.ingest(job["topic"], findings, summary)
         if quiet(job) and n:
             import companion
+            topic_research.note_told(job["topic"][:60], job.get("report"), findings, summary)   # "give them to me"
             companion.tell(f"While you were away I read up on \"{job['topic'][:60]}\", dear: {n} new notes in my memory.",
                            "notable", "research")
     except Exception as e:

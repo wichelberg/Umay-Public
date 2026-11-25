@@ -72,6 +72,18 @@ SEARCH_ELSEWHERE = re.compile(r"\b(?:inbox|gmail|outlook|memory|youtube|spotify)
                               r"computer|e-?mails?|mails?|tabs?|playlists?)\b", re.IGNORECASE)
 
 
+# "Could you do it again": d3 reads it alone, sees no action in it and says none (0.61, 2026-11-24 13:26, after a write_file
+# the owner had missed while away); the talker then said "Done, dear. The file is on your desktop" with nothing written.
+# Only doing words: "say that again" / "tekrar söyle" is a question for the talker.
+AGAIN = re.compile(r"\b(?:do|try|run|make|redo)\b[^.?!]{0,20}\bagain\b|\bretry\b|\bredo\b|\bone more (?:time|try)\b|"
+                   r"\b(?:tekrar|yeniden|bir\s+daha)\s+(?:dene|yap|et|olu[sş]tur|yaz|çalıştır)\w*", re.IGNORECASE)
+
+
+def asks_again(text):
+    """The owner's own message asks to do the last thing again (AGAIN); never a plan step's prompt."""
+    return not text.startswith(task_plan.STEP_START) and bool(AGAIN.search(text))
+
+
 def asks_search(text):
     """The owner's own message asks for a web search in words (SEARCH_ASKED); never a plan step's prompt."""
     return (not text.startswith(task_plan.STEP_START) and bool(SEARCH_ASKED.search(text))

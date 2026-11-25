@@ -948,6 +948,11 @@ def _turn(chat, user_text):
     known = memory_cortex.context_for(user_text) if MODES[chat["mode"]]["local"] else ""
     if MODES[chat["mode"]]["local"]:  # what she researched earlier, with its dates (words only, a few ms)
         known += topic_research.knowledge_for(user_text)
+        # the notes she just told about ("I read up on X: 7 new notes"), for "give them to me" / "paste them in a file"
+        said_lines = [m for m in chat["messages"] if m.get("role") in ("user", "assistant")
+                      and isinstance(m.get("content"), str) and m["content"]]   # tool rounds don't use up the window
+        known += topic_research.told_for(user_text, " ".join(
+            m["content"] for m in said_lines[-topic_research.TOLD_BEFORE:] if m["role"] == "assistant"))
     said = memory_cortex.HINT.sub("", user_text or "").replace("’", "'")
     about_memory = MEMORY_ASKED.search(said) or OWNER_TELLS.search(said)
     timed = TIME_ASKED.search(said) or memory_cortex.DAY_DATE.search(known)
@@ -1242,6 +1247,7 @@ ARGS_SYSTEM = ("You fill in the arguments of one tool call for Umay, a desktop a
                "about. Never make up a path, a name, an address, a time or a year: use what is written, as it is written. "
                "A search for something recent names no year unless the message does.")
 ARGS_TOKENS = 700        # write_file's text and a mail's body are arguments too
+ARGS_NOTE_TOKENS_MOST = 1000   # added to ARGS_TOKENS for a long note (~3 characters a token): topic_research.told_for
 ARGS_RESULT_CHARS = 1500  # of each earlier answer of the turn: the tab or the file the next call names is in it
 BEFORE_CHARS = 900
 # Nothing chose a tool (the NPU's server is down): the model must not act as if one had run.
@@ -1322,7 +1328,10 @@ def _arguments(mode, tool, request, before, done, run):
     parts.append(f"The tool to call now: {fn['name']}\nWhat it does: {fn.get('description', '')}\n"
                  f"Its parameters: {json.dumps(schema, ensure_ascii=False)}")
     parts.append(f"Now: {now:%Y-%m-%d %H:%M} ({now:%A}).")
-    body = {"model": mode["model"], "temperature": 0, "max_tokens": _args_tokens(schema),
+    tokens = _args_tokens(schema)
+    if tokens == ARGS_TOKENS:   # a long text may copy the note (her research notes into a txt): room for it, or the JSON is cut
+        tokens += min(ARGS_NOTE_TOKENS_MOST, len(getattr(_memory, "note", "")) // 3)
+    body = {"model": mode["model"], "temperature": 0, "max_tokens": tokens,
             "messages": [{"role": "system", "content": ARGS_SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "arguments", "schema": schema}},
             **_request_extras(mode), **_args_thinking(mode)}
@@ -1432,13 +1441,33 @@ NOT_DONE_NOTE = ("\n(No tool that could do it ran in this request, so you have n
                  "deleted anything. Say plainly what you did and what you did not do. Never say you did.)")
 NOT_DONE_ANSWER = "I haven't done that yet, dear: nothing ran for it in this request."
 CLAIM_HISTORY = 14      # messages back whose tool calls make "I opened it" true
+# A tool that answered with one of these did nothing, so it backs no claim (2026-11-24 13:26: the owner was away, the
+# write_file of the turn before was declined, "could you do it again" ran nothing, and "Done, dear. The file is on your
+# desktop" passed because that declined call was in the history). Only plain failures: a missed one costs what it did
+# before, a wrong one turns a true "done" into an apology.
+FAILED = re.compile(r"^\s*(?:The user declined|Access denied|Refusing\b|Failed\b|Doesn't exist|Not (?:opened|searched|clicked|"
+                    r"sent|saved|done)\b|NOT done\b|Unknown tool|Tool execution error|Bilinmeyen araç|Araç çalıştırma "
+                    r"hatası)|isn't one of this step's tools")
+
+
+def failed(result):
+    """A tool's answer that says it did nothing (FAILED)."""
+    return bool(FAILED.search(str(result or "")))
+
+
+def _ran_names(done, history=()):
+    """The tools that did something: this request's (`done`: name, args, result) and the history's calls whose own
+    answer (the tool message with their id) is not a failure; a call whose answer isn't there counts."""
+    answers = {m.get("tool_call_id"): m.get("content") for m in history if isinstance(m, dict) and m.get("role") == "tool"}
+    return [d[0] for d in done if not failed(d[2])] + [
+        tc["function"]["name"] for m in history if isinstance(m, dict) for tc in (m.get("tool_calls") or [])
+        if not failed(answers.get(tc.get("id")))]
 
 
 def false_claim(answer, done, history=()):
-    """The kind ("open", "close", ...) of an action the answer says it did while no tool of that kind ran in `done`
-    (name, args, result) or in `history` (messages: their tool calls count), else None."""
-    names = [d[0] for d in done] + [tc["function"]["name"] for m in history if isinstance(m, dict)
-                                    for tc in (m.get("tool_calls") or [])]
+    """The kind ("open", "close", ...) of an action the answer says it did while no tool of that kind did something
+    (_ran_names) in `done` (name, args, result) or in `history` (messages: their tool calls), else None."""
+    names = _ran_names(done, history)
     for kind, (claimed, tool, denied) in _CLAIM_RES.items():
         if claimed.search(denied.sub("", answer or "")) and not any(tool.search(n) for n in names):
             return kind
@@ -1480,6 +1509,30 @@ def _say(mode, messages, run, extra="", done=None):
     return content
 
 
+DECLINED = "The user declined"   # pc_tools._declined(): a "no" or no answer to the confirmation
+AGAIN_NOTE = ("\n(The owner asks to do again what the turn before tried: {call}, which answered: {result}. Write the "
+              "arguments for that again, mended if the answer says what was wrong.)")
+
+
+def _last_call(history, offered):
+    """(name, args, its answer) of the last tool call of the turn before, if that tool is in `offered`, else None:
+    what "do it again" means (tool_pick.asks_again)."""
+    starts = _turn_starts(history)
+    turn = history[starts[-1]:] if starts else []
+    answers = {m.get("tool_call_id"): str(m.get("content") or "") for m in turn if m.get("role") == "tool"}
+    for m in reversed(turn):
+        for tc in reversed(m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
+            name = tc["function"]["name"]
+            if name not in offered:
+                continue
+            try:
+                args = json.loads(tc["function"].get("arguments") or "{}")
+            except ValueError:
+                continue
+            return (name, args, answers.get(tc.get("id"), "")) if isinstance(args, dict) else None
+    return None
+
+
 def _picked_loop(mode, messages, rounds, called, run, tools=None):
     """_tool_loop for a picking mode (UMAY_TOOL_CHOICE=npu). Each round the NPU's decision model names the next
     tool from the owner's message and what the tools answered so far (tool_pick.choose), the model writes that
@@ -1504,15 +1557,28 @@ def _picked_loop(mode, messages, rounds, called, run, tools=None):
             except Exception as e:  # the NPU's server is down or answered nonsense: no tool this round
                 error = f"{type(e).__name__}: {e}"[:160]
         chose = time.monotonic()
+        again = None
+        if not name and not error and not done and tool_pick.asks_again(said):
+            again = _last_call(messages[:start], by_name)
+            if again:
+                name = again[0]
         if name:
             try:
-                args = _arguments(mode, by_name[name], request, before, done, run)
+                if again and str(again[2]).startswith(DECLINED):
+                    args = dict(again[1])     # missed or declined: nothing has changed, the same call is the one asked for
+                elif again:
+                    args = _arguments(mode, by_name[name], request + AGAIN_NOTE.format(
+                        call=f"{name}({json.dumps(again[1], ensure_ascii=False)[:300]})",
+                        result=_trim_result(again[2], ARGS_RESULT_CHARS)), before, done, run)
+                else:
+                    args = _arguments(mode, by_name[name], request, before, done, run)
                 repeat = any(d[0] == name and d[1] == args for d in done)
             except Exception as e:
                 error = f"arguments: {type(e).__name__}: {e}"[:160]
         tool_pick.note_pick(text=said[:300], round=n, tool=name, p=None if likely is None else round(float(likely), 3),
                             seconds=round(chose - began, 2), args_seconds=round(time.monotonic() - chose, 2),
-                            **({"error": error} if error else {}), **({"repeat": True} if repeat else {}))
+                            **({"error": error} if error else {}), **({"repeat": True} if repeat else {}),
+                            **({"again": True} if again else {}))
         if args is None or repeat:
             down = (ARGS_FAILED if error.startswith("arguments") else TOOLS_DOWN) if error and not done else ""
             return _say(mode, messages, run, down, done)

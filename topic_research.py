@@ -21,11 +21,13 @@ are away, written into the memory as many small dated neurons, and looked at aga
 Settings: UMAY_TOPIC_RESEARCH (on), UMAY_TOPIC_REFRESH_DAYS (3), UMAY_TOPIC_PER_DAY (2), UMAY_TOPIC_MAX (40 topics kept),
 UMAY_TOPIC_PAGES (10) and UMAY_TOPIC_MINUTES (30) for one job.
 """
+import json
 import os
 import re
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 import memory_cortex
 
@@ -361,3 +363,67 @@ def knowledge_for(text, store=None, limit=RECALL_LIMIT):
     except Exception as e:  # memory must never break a reply
         memory_cortex._log(f"topic recall failed: {type(e).__name__}: {e}")
         return ""
+
+
+# --- what she told the owner she read up on -------------------------------------------------------------------------
+# 2026-11-24: "While you were away I read up on "reddit free UK streaming Shaun of the Dead": 7 new notes", then "give
+# them to me please" got "I don't have the seven notes in front of me", and "create a txt file on the desktop and paste
+# it inside" a write_file whose content was only the file's name: knowledge_for finds neurons by shared words, and those
+# messages share none with the notes. So the notes she told about are kept (`note_told`, research._remember) and go into
+# the note of a message that points back at them while her line is still among the last ones (`told_for`).
+TOLD_NAME = "topic_told.json"
+TOLD_HOURS = 12
+TOLD_CHARS = 2400
+TOLD_SUMMARY_CHARS = 600
+TOLD_BEFORE = 8           # written lines (the owner's and hers, not tool rounds) back her line about them may be
+TOLD_WORDS = 0.7          # of the topic's words that her line must hold (the companion words it in her own way)
+POINTS_BACK = re.compile(r"\b(?:them|these|those|it|that|notes?|research|report|findings?|paste|copy|give|show|send|"
+                         r"read|list|file|txt|onlar[ıi]?|notlar\w*|ara[sş]t[ıi]rma\w*|rapor\w*|yap[ıi][sş]t[ıi]r\w*|"
+                         r"dosya\w*)\b", re.IGNORECASE)
+
+
+def _told_path():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Umay" / TOLD_NAME
+
+
+def note_told(topic, report, findings, summary=None, now=None, path=None):
+    """Keeps what a quiet job found, for told_for: the topic as she said it, the report's path and the notes (the summary,
+    then one line per claim with its label and source). Never raises."""
+    lines = []
+    text = " ".join(str((summary or {}).get("summary") or "").split())
+    if text:
+        lines.append(f"Summary: {text[:TOLD_SUMMARY_CHARS]}")
+    for item in findings or []:
+        for g in item.get("groups") or []:
+            claim = " ".join(str(g.get("claim") or "").split())
+            if claim:
+                hosts = ", ".join(dict.fromkeys(re.sub(r"^https?://(?:www\.)?([^/]+).*$", r"\1", m.get("url", ""))
+                                                for m in g.get("members") or [] if m.get("url")))
+                lines.append(f"- ({g.get('label') or 'single source'}) {claim}" + (f" [{hosts}]" if hosts else ""))
+    try:
+        target = path or _told_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"topic": " ".join(str(topic).split()), "report": str(report or ""),
+                                      "at": _now(now), "notes": "\n".join(lines)[:TOLD_CHARS]}, ensure_ascii=False),
+                          encoding="utf-8")
+    except OSError as e:
+        memory_cortex._log(f"topic research: told notes not kept: {e}")
+
+
+def told_for(text, recent, now=None, path=None):
+    """The note for a message that points back (POINTS_BACK) at the notes she told about, while a line of hers naming the
+    topic (TOLD_WORDS of its words) is in `recent` (her last lines) and the notes are not older than TOLD_HOURS; else ""."""
+    if not text or not POINTS_BACK.search(memory_cortex.HINT.sub("", text)):
+        return ""
+    try:
+        told = json.loads((path or _told_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    topic = str(told.get("topic") or "")
+    named = words(topic)
+    if (not named or not told.get("notes") or _now(now) - float(told.get("at") or 0) > TOLD_HOURS * 3600
+            or len(named & words(recent)) / len(named) < TOLD_WORDS):
+        return ""
+    report = f" (the whole report: {told['report']})" if told.get("report") else ""
+    return (f"\n\n(The notes you told the owner about, from reading up on \"{topic}\"{report}. They are yours to give, "
+            f"show or write into a file when asked; write them as they are here:\n{told['notes']})")
