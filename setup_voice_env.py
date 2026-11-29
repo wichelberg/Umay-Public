@@ -1,17 +1,18 @@
 """Sets up local speech-to-text: python setup_voice_env.py [--test audio_file] [--training]
 
-Creates voice_env (paths.voice_home()/env): a small venv whose own site-packages hold
-only faster-whisper and ctranslate2. Everything else (numpy, onnxruntime, tokenizers,
-huggingface_hub, av, and the CUDA DLLs that ship with torch) is read from Wichelberg's
-training venv through a .pth file, so nothing big is downloaded twice. That venv is
-never changed: packages go in with --no-deps, so pip can't upgrade or remove its
-pinned versions (RVC training needs them).
+Creates voice_env (paths.voice_home()/env): a plain venv with faster-whisper, its
+dependencies (numpy, onnxruntime, tokenizers, huggingface_hub, av) and the cuBLAS 12 /
+cuDNN 9 wheels ctranslate2 needs on the GPU (~2 GB in all). Until 2026-11-28 it held only
+faster-whisper and ctranslate2 and read the rest from Wichelberg's training venv through a
+.pth file; that venv was deleted, the fallback speech worker broke unseen (no numpy), so
+voice_env now depends on nothing else.
 
 Then it downloads the Whisper model (UMAY_STT_MODEL; Umay itself never downloads
 one) and starts speech_worker.py once to check it loads (and on which device). Safe to
 run again, e.g. after changing UMAY_STT_MODEL.
 
---training instead makes train_env (paths.voice_home()/train_env) the same way, for
+--training instead makes train_env (paths.voice_home()/train_env) on top of a torch venv (its own
+site-packages hold only the few packages below, the rest is read through a .pth file), for
 train_stt.py: peft, accelerate and ctranslate2 (its model converter), so the runtime
 voice_env stays small.
 
@@ -23,7 +24,7 @@ with piper-tts (~180 MB, it needs no torch), and downloads the Piper voice (UMAY
 camera follows a hand and moves the mouse): a plain venv with MediaPipe (its hand model is inside the
 package) and OpenCV, ~250 MB, all on the CPU.
 
-.env: UMAY_TORCH_VENV (default Documents\\Projects\\Wichelberg_VoiceChanger\\data\\egitim\\venv),
+.env: UMAY_TORCH_VENV (--training only; default Documents\\Projects\\Wichelberg_VoiceChanger\\data\\egitim\\venv),
       UMAY_VOICE_HOME, UMAY_STT_MODEL, UMAY_STT_LANGUAGE, UMAY_PIPER_VOICE.
 """
 import argparse
@@ -34,7 +35,7 @@ from pathlib import Path
 
 import paths
 
-PACKAGES = ["faster-whisper==1.2.1", "ctranslate2==4.8.3"]
+PACKAGES = ["faster-whisper==1.2.1", "ctranslate2==4.8.3", "nvidia-cublas-cu12", "nvidia-cudnn-cu12==9.*"]
 PIPER_PACKAGES = ["piper-tts==1.8.0"]
 # 0.10.14: the last releases still have mediapipe.solutions.hands with its model inside (later ones only the
 # Tasks API, which downloads a .task file).
@@ -79,6 +80,20 @@ def make_overlay(env, packages):
     print("Installing", ", ".join(packages), "...")
     subprocess.run([str(python), "-m", "pip", "install", "--no-deps", "--disable-pip-version-check", *packages],
                    check=True)
+    return python
+
+
+def make_voice():
+    """voice_env: a plain venv with PACKAGES and their dependencies. Returns its python."""
+    env = paths.voice_home() / "env"
+    python = env / "Scripts" / "python.exe"
+    if not python.is_file():
+        print(f"Creating {env} ...")
+        subprocess.run([sys.executable, "-m", "venv", str(env)], check=True)
+    old_link = env / "Lib" / "site-packages" / PTH_NAME  # an older voice_env read a torch venv through it
+    old_link.unlink(missing_ok=True)
+    print("Installing", ", ".join(PACKAGES), "...")
+    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *PACKAGES], check=True)
     return python
 
 
@@ -143,7 +158,7 @@ def main():
         print(f"Done. Run training with: {python} train_stt.py --help")
         return
 
-    python = make_overlay(paths.voice_home() / "env", PACKAGES)
+    python = make_voice()
 
     os.environ["UMAY_STT_PYTHON"] = str(python)
     import voice  # after the env exists: it looks for voice_env when used

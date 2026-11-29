@@ -496,9 +496,9 @@ def start(files, source="other"):
     """Starts the job on research's thread slot and answers at once. One job (of either kind) at a time."""
     with R._lock:
         if R._job["thread"] is not None and R._job["thread"].is_alive():
-            return f"I'm already working on \"{R._job['topic'][:60]}\", dear. It's at: {R._job['stage'] or 'starting'}."
+            return f"I'm already working on \"{R._job['topic'][:60]}\". It's at: {R._job['stage'] or 'starting'}."
         if not planner_server.available():
-            return "I can't study the PDFs right now, dear: the local planner's model isn't there."
+            return "I can't study the PDFs right now: the local planner's model isn't there."
         note = " A game has the machine, so it waits until the game ends." if llama_server.hold["on"] else ""
         stamp = datetime.now()
         paths = [str(p) for p in files]
@@ -506,5 +506,5 @@ def start(files, source="other"):
         job = {"id": f"{stamp:%Y%m%d-%H%M%S}-{hashlib.sha1(chr(10).join(paths).encode('utf-8', 'replace')).hexdigest()[:6]}",
                "topic": topic, "created": stamp.isoformat(timespec="seconds"), "source": source, "mode": "pdf", "files": paths}
         R._launch(job)
-    return (f"On it, dear. I'll study {len(paths)} PDF{'s' if len(paths) != 1 else ''} here on the PC, nothing goes to the web. "
+    return (f"On it. I'll study {len(paths)} PDF{'s' if len(paths) != 1 else ''} here on the PC, nothing goes to the web. "
             f"It can take a while for a long file. The report goes to Documents\\Umay Research and to Telegram.{note}")

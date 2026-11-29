@@ -34,6 +34,9 @@ LAUNCH_WAIT_S = 20    # how long a launched app gets to open a window
 EXISTING_AFTER_S = 3  # an app that was already open: its own window counts after this long
 UAC_PROCESS = "consent.exe"
 BROWSERS = {"opera.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"}
+# Apps with their own tool, so open_app_note's "start with window_control" only costs a plan step (2026-11-29: a plan
+# for adding songs to a playlist spent one of its 4 steps bringing Spotify to the front, while the owner was away).
+OWN_TOOL_APPS = {"spotify.exe"}
 MIN_NAME = 5          # shorter names ("code") are everyday words
 
 SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE = 3, 6, 9
@@ -351,11 +354,11 @@ def asked(text):
 
 
 def open_app_note(text):
-    """A line for the model when the request names an open app, else "". Browsers have their own tools."""
+    """A line for the model when the request names an open app, else "". Browsers and Spotify have their own tools."""
     said, words = pc_tools._normalize(text), set(re.findall(r"\w+", text.lower()))
     for exe, app in system_tools._open_apps().items():
         stem = exe[:-4].lower()
-        if exe in BROWSERS:
+        if exe in BROWSERS or exe.lower() in OWN_TOOL_APPS:
             continue
         titled = next((t for t in app["titles"] if len(t) >= MIN_NAME and pc_tools._normalize(t) in said), None)
         if titled or (len(stem) >= MIN_NAME and stem in words):

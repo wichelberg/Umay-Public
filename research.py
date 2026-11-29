@@ -597,7 +597,7 @@ def _remember(job, findings, summary):
         if quiet(job) and n:
             import companion
             topic_research.note_told(job["topic"][:60], job.get("report"), findings, summary)   # "give them to me"
-            companion.tell(f"While you were away I read up on \"{job['topic'][:60]}\", dear: {n} new notes in my memory.",
+            companion.tell(f"While you were away I read up on \"{job['topic'][:60]}\": {n} new notes in my memory.",
                            "notable", "research")
     except Exception as e:
         memory_cortex._log(f"topic research: ingest failed: {type(e).__name__}: {e}")
@@ -643,9 +643,9 @@ def start(topic, source="other", extra=None):
     and angle), saved so a restart still knows them."""
     with _lock:
         if _job["thread"] is not None and _job["thread"].is_alive():
-            return f"I'm already researching \"{_job['topic'][:60]}\", dear. It's at: {_job['stage'] or 'starting'}."
+            return f"I'm already researching \"{_job['topic'][:60]}\". It's at: {_job['stage'] or 'starting'}."
         if not planner_server.available():
-            return "I can't research right now, dear: the local planner's model isn't there."
+            return "I can't research right now: the local planner's model isn't there."
         if llama_server.hold["on"]:
             note = " A game has the machine, so it waits until the game ends."
         else:
@@ -654,7 +654,7 @@ def start(topic, source="other", extra=None):
         job = {"id": f"{stamp:%Y%m%d-%H%M%S}-{hashlib.sha1(topic.encode('utf-8', 'replace')).hexdigest()[:6]}",
                "topic": topic, "created": stamp.isoformat(timespec="seconds"), "source": source, **(extra or {})}
         _launch(job)
-    return (f"On it, dear. I'll research \"{topic[:80]}\" and check the claims against each other. It takes 15 to 40 minutes. "
+    return (f"On it. I'll research \"{topic[:80]}\" and check the claims against each other. It takes 15 to 40 minutes. "
             f"The report goes to Documents\\Umay Research and to Telegram.{note}")
 
 
@@ -699,10 +699,10 @@ def command(text):
     else None: no model, a job can't wait for the planner to read it."""
     text = text or ""
     if STOP_ASKED.search(text):
-        return ("Stopping the research, dear. It ends after the request it is on; the pages it read are kept."
-                if stop() else "There is no research running, dear.")
+        return ("Stopping the research. It ends after the request it is on; the pages it read are kept."
+                if stop() else "There is no research running.")
     if STATUS_ASKED.search(text) and status():
-        return f"{status()} It takes 15 to 40 minutes in all, dear."
+        return f"{status()} It takes 15 to 40 minutes in all."
     return None
 
 

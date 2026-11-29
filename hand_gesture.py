@@ -5,11 +5,10 @@ answers. Eyes takes both hands; one hand is Hand, the pointer; two at once (in t
 One hand (Hand):
 - The cursor follows the palm's middle (the wrist and the knuckles), not a fingertip: closing the hand moves
   the fingertips a lot and the palm hardly at all, so grabbing doesn't jump the cursor.
-- Like a trackpad, not a map of the picture (2026-11-03: the middle of a 20 fps camera's picture stretched
-  over both monitors made a shaking hand jump the cursor, and the far corners took a long reach): the hand's
-  movement moves the cursor, slow movement finely (GAIN_PX px a camera width), fast movement up to MAX_GAIN
-  times further, across the monitors. Where the hand is in the picture doesn't matter; a hand coming back
-  carries on from where the cursor is (the real mouse moving it too).
+- Like a joystick (the owner, 2026-11-27; before it a trackpad, and before that a map of the picture, which made a
+  shaking hand jump the cursor over both monitors): a circle in the middle of the picture (CIRCLE, round on the
+  picture) where the cursor stands; the palm outside it pushes the cursor in the palm's direction from the middle,
+  slowly just outside, faster further out (push_speed), the vertical part slower (VERTICAL). A hand coming back carries on from where the cursor is (the real mouse moving it too).
 - An open hand moves the cursor; a fist holds the left button down (a drag) until the hand opens again. Fist
   / open needs FRAMES frames in a row, and between the two (2 fingers out) the hand keeps what it was, so it
   doesn't flicker.
@@ -50,16 +49,34 @@ PINCH_ON, PINCH_OFF = 0.28, 0.45   # thumb tip to index tip, in hand sizes (wris
 PINCH_FRAMES = 2
 CLICK_STILL_SECONDS = 0.35
 PEACE_SECONDS = 1.0
-GAIN_PX = 1600          # px the cursor goes for a camera width of slow movement
-MAX_GAIN = 4.0          # fast movement goes this many times further
-SLOW, FAST = 0.1, 1.0   # camera widths a second: from SLOW on the gain grows, at FAST it is MAX_GAIN
-STILL_SPEED = 0.03      # camera widths a second: slower is the shaking of a still hand (~1.5 px a frame)
+# The cursor like a joystick (the owner, 2026-11-27: a trackpad over several monitors was tiring). First a rectangle
+# (40% of the picture, x and y on their own): up / down sped up far too much (the 4:3 picture's short side and a desktop
+# 3600 px wide but 1080 tall: the same px a second crossed it 3.3x faster) and a diagonal only came from a corner. Now a
+# circle in the middle, CIRCLE picture widths in radius (round on the picture: y is measured in widths too), where the
+# cursor stands (the owner: no fine moves inside); the palm outside it pushes the cursor in its direction from the
+# middle, PUSH_MIN_PX a second just outside, up to PUSH_MAX_PX PUSH_ROOM further out (PUSH_CURVE > 1: most of the way
+# slow, for aiming); the vertical part times VERTICAL. The picture's top / bottom are nearer the circle than its sides,
+# so up / down never reach full speed either.
+CIRCLE = 0.2
+PUSH_MIN_PX = 150
+PUSH_MAX_PX = 2400
+PUSH_ROOM = 0.3
+PUSH_CURVE = 1.6
+VERTICAL = 0.6
+PUSH_LOG_SECONDS = 1.0  # while pushing, a line this often (note): how far out, which way, how fast, for tuning
+# A push starts only PUSH_START widths outside the circle and goes on until the palm is back inside it (2026-11-27:
+# 21 of the owner's 44 s of pushing were 0.00-0.02 out: a hand resting on the edge crept the cursor along).
+PUSH_START = 0.03
+PUSH_MAX_DT = 0.1       # s: a gap between frames (a dropped one) doesn't throw the cursor across the screen
 FLING_SPEED = 2.0       # camera widths (or heights) a second: a quick drag is ~1, a flick ~3
 FLING_WINDOW = 0.15     # seconds the speed is measured over
 OUT_SPEED = 1.2         # a held fist gone at this speed...
 OUT_EDGE = 0.18         # ...this close to the picture's edge it was heading for: thrown out of the picture
 ZOOM_STEP = 0.06        # camera widths the two palms' distance changes for one zoom step
-SIDE_RATIO = 0.45       # knuckles (index's to little finger's) closer than this many hand sizes: side-on
+# knuckles (index's to little finger's) closer than this many hand sizes: side-on. 0.45 until 2026-11-27: pushing the
+# joystick left turned the owner's hand to 0.40-0.45 (14 times in 1.5 min) and each froze the cursor as a push; his
+# real window-closing pushes went to 0.23-0.33.
+SIDE_RATIO = 0.38
 PUSH_DIST = 0.15        # camera widths a side-on hand moves sideways: a push (closes the active window)
 SPREAD_DIST = 0.2       # camera widths two side-on hands part by: every window
 STRETCH_PX = 2000       # px the window grows for a camera width the fists part by
@@ -188,9 +205,22 @@ def out_of_picture(flight, now):
     return way if ahead >= 1 - OUT_EDGE else None
 
 
-def gain(speed):
-    """How much further than GAIN_PX the cursor goes at `speed` camera widths a second."""
-    return 1 + (MAX_GAIN - 1) * min(1.0, max(0.0, (speed - SLOW) / (FAST - SLOW)))
+def push_speed(beyond):
+    """px a second the cursor is pushed for a palm `beyond` picture widths outside the circle (0 inside)."""
+    if beyond <= 0:
+        return 0.0
+    return PUSH_MIN_PX + (PUSH_MAX_PX - PUSH_MIN_PX) * min(1.0, beyond / PUSH_ROOM) ** PUSH_CURVE
+
+
+def push(x, y, aspect):
+    """(vx, vy) px a second for the palm at (x, y) of the picture (0-1; aspect = height / width): nothing inside the
+    circle, else along the palm's direction from the middle, the vertical part times VERTICAL."""
+    dx, dy = x - 0.5, (y - 0.5) * aspect
+    r = math.hypot(dx, dy)
+    speed = push_speed(r - CIRCLE)
+    if not speed:
+        return 0.0, 0.0
+    return speed * dx / r, speed * dy / r * VERTICAL
 
 
 class OneEuro:
@@ -230,6 +260,9 @@ class Hand:
         self.area, self.aspect = area, aspect
         self.fx, self.fy = OneEuro(1.0, 8.0), OneEuro(1.0, 8.0)  # in camera widths: beta ~ 2000x the px one's
         self.pos = ((area[0] + area[2]) / 2, (area[1] + area[3]) / 2)
+        self.next = self.pos       # where _move would put it (self.pos once the move is sent)
+        self.push_noted = -1e9     # when the last push line was noted (PUSH_LOG_SECONDS)
+        self.pushing = False       # the palm went PUSH_START out of the circle and hasn't come back in
         self.last = None           # (time, filtered x, y) of the previous frame with the hand
         self.fist = False          # what the hand is, after FRAMES frames agreed
         self.pressed = False       # the left button is down
@@ -284,6 +317,7 @@ class Hand:
         if self.pinching or now < self.still_until:
             return out
         if move:
+            self.pos = self.next   # only a move that is sent counts: side-on, tapping or ✌ push nothing up meanwhile
             out.append(("move", round(self.pos[0]), round(self.pos[1])))
         if self.pressed:
             throw = self._throw(ux, uy, now)
@@ -304,29 +338,40 @@ class Hand:
         return out
 
     def _move(self, ux, uy, now, cursor):
-        """Moves self.pos by the filtered palm's movement since the last frame; True if it moved a pixel."""
+        """Where the filtered palm pushes the cursor since the last frame (the joystick: CIRCLE, push): sets
+        self.next (update() makes it self.pos when it sends the move); True if it moves a pixel."""
         x, y = self.fx(ux, now), self.fy(uy, now)
         last, self.last = self.last, (now, x, y)
         if cursor is not None and math.dist(cursor, self.pos) > 3:
             self.pos = tuple(map(float, cursor))   # the real mouse moved it, or the edge of the desktop held it
-        if last is None or now <= last[0]:
+        self.next = self.pos
+        if last is None or now <= last[0] or self.pinching or now < self.still_until:
             return False
-        dx, dy = x - last[1], (y - last[2]) * self.aspect
-        speed = math.hypot(dx, dy) / (now - last[0])
-        if speed < STILL_SPEED or self.pinching or now < self.still_until:
-            return False           # the filter follows, the cursor stands (a still hand shakes a little)
-        g = gain(speed)
+        dt = min(now - last[0], PUSH_MAX_DT)
+        beyond = math.hypot(x - 0.5, (y - 0.5) * self.aspect) - CIRCLE
+        if beyond <= 0:
+            self.pushing = False   # back inside the circle: the cursor stands
+        elif beyond >= PUSH_START:
+            self.pushing = True
+        if not self.pushing:
+            return False           # inside, or resting on the edge without having gone out
+        vx, vy = push(x, y, self.aspect)
+        if now - self.push_noted >= PUSH_LOG_SECONDS:
+            self.push_noted = now
+            r = math.hypot(x - 0.5, (y - 0.5) * self.aspect)
+            note(f"push: {r - CIRCLE:.2f} widths out of the circle, toward {round(math.degrees(math.atan2(-vy, vx)))} deg "
+                 f"(0 right, 90 up), {math.hypot(vx, vy):.0f} px/s")
         left, top, right, bottom = self.area
         old = self.pos
-        self.pos = (min(right - 1, max(left, old[0] + dx * GAIN_PX * g)),
-                    min(bottom - 1, max(top, old[1] + dy * GAIN_PX * g)))
-        return round(self.pos[0]) != round(old[0]) or round(self.pos[1]) != round(old[1])
+        self.next = (min(right - 1, max(left, old[0] + vx * dt)), min(bottom - 1, max(top, old[1] + vy * dt)))
+        return round(self.next[0]) != round(old[0]) or round(self.next[1]) != round(old[1])
 
     def forget(self):
         """The hand's next frame starts afresh (no movement from an old position)."""
         self.fx.reset()
         self.fy.reset()
         self.last = None
+        self.pushing = False
 
     def _throw(self, x, y, now):
         """"left" / "right" / "up" / "down" when the held palm moves at FLING_SPEED or faster, else None."""

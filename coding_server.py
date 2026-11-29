@@ -55,7 +55,7 @@ def _env(name, default=""):
     return os.environ.get(name, "").strip() or default
 
 
-GAME_REFUSAL = "I can't do coding mode during a game, dear: my model is off while you play. Ask me again after the game."
+GAME_REFUSAL = "I can't do coding mode during a game: my model is off while you play. Ask me again after the game."
 GAME_STOPPED = "A game started, so I stopped: my model is off while you play. What I already changed is in the Changes tab."
 SHARED_THINK_BUDGET = 256     # measured in coding_spike on Inkling (10/10)
 
@@ -362,8 +362,12 @@ def post_chat(body, timeout=600):
         if llama_server.hold["on"]:
             raise requests.ConnectionError(GAME_REFUSAL)
         budget = _env("UMAY_CODING_THINK_BUDGET")
-        return llama_server.post_chat({**body, **llama_server.think_field(
-            int(budget) if budget.isdigit() else SHARED_THINK_BUDGET)}, timeout=timeout)
+        leveled = llama_server.level("coding")   # UMAY_THINK_CODING (2026-11-26), e.g. medium:1024; else the budget alone
+        field = (llama_server.think_field(leveled[1], leveled[0]) if leveled else
+                 llama_server.think_field(int(budget) if budget.isdigit() else SHARED_THINK_BUDGET))
+        if leveled and body.get("max_tokens"):
+            body = {**body, "max_tokens": body["max_tokens"] + leveled[1]}   # the thinking must not eat the answer
+        return llama_server.post_chat({**body, **field}, timeout=timeout)
     for attempt in (1, 2):
         ensure()
         with _lock:

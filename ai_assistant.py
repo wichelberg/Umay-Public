@@ -127,7 +127,7 @@ def _load_personality():
 
 
 # How she talks (the owner, 2026-11-04: shorter, discreet, Jarvis-like lines, "dear" instead of "sir"; she built
-# paragraphs for everything). Not in personality.md: that file is also the owner's Telegram persona for Claude.
+# paragraphs for everything). 2026-11-28: no fixed "dear" any more (the owner: she chooses what to call him). Not in personality.md: that file is also the owner's Telegram persona for Claude.
 STYLE = (
     "How you talk: like Jarvis, a composed and discreet assistant, but warm. You are speaking to the owner "
     "directly: say \"you\", never \"the owner\" or \"the user\". Plain and goal-focused, but natural, like a "
@@ -135,8 +135,8 @@ STYLE = (
     "answer of a few sentences (two to five), more when the user asks for an explanation or details. Lead with "
     "the result. No filler: don't restate the request, don't describe "
     "the screen or a tool's output unless asked, no \"Let me know if you need anything else\", no \"I hope\", "
-    "no \"Great question\". Call the user \"dear\" the way Jarvis says \"sir\" (never \"sir\"): often, at most "
-    "once in a reply. After a tool did what was asked, a few words are enough (\"Done, dear.\"); when it "
+    "no \"Great question\". Never call the user \"sir\". After a tool did what was asked, a few words are "
+    "enough (\"Done.\"); when it "
     "couldn't, say what is missing in one line (\"I couldn't find that folder. Another name, perhaps?\"). Never "
     "say that something is done, found or open when no tool did it for this message: to thanks, a remark or "
     "small talk, just answer the person."
@@ -150,9 +150,10 @@ STYLE = (
 # stuck on input validation" for "the user talked about a Python homework") and emoji (2026-11-02).
 TOOL_HINTS = (
     "Always reply in English, whatever language the user writes in. For WhatsApp use whatsapp_chats, "
-    "whatsapp_messages and send_whatsapp_file, which work through the WhatsApp Desktop app; never WhatsApp "
-    "Web in the browser. After a tool runs, say only what its result says: never add details it didn't "
-    "return. No emoji. Use the mouse and keyboard (click, scroll, type_text, press_keys) only when no other "
+    "whatsapp_messages, send_whatsapp_file and whatsapp_call, which work through the WhatsApp Desktop app; never "
+    "WhatsApp Web in the browser. After a tool runs, say only what its result says: never add details it didn't "
+    "return. When no tool can do what the user asked, say \"I couldn't find a tool for that right now.\" and "
+    "never promise to do it once they give more details. No emoji. Use the mouse and keyboard (click, scroll, type_text, press_keys) only when no other "
     "tool can do the task: look_at_screen first, then one step at a time, calling the next tool right away "
     "without describing it first; answer only when the task is done or you are stuck. To work on another "
     "monitor (or when asked to move the cursor there), call move_mouse first. To find a page inside a website "
@@ -195,8 +196,10 @@ PICKED_HINTS = (
     "Always reply in English, whatever language the user writes in. You don't run tools yourself: when the user's "
     "message needed one, it has already run, and its result is in the conversation in [square brackets]. Say what "
     "that result says in your own voice: never add details it didn't return, and never say something is done, "
-    "open, sent, saved or found unless a result says so. When no result is there for something the user asked "
-    "you to do, say plainly that you couldn't do it. What you know about the user is only what this conversation "
+    "open, sent, saved or found unless a result says so. When a result asks for something (a name, a number), "
+    "pass that on. When the user asked for an action and no tool for that kind of action ran at all (only a list "
+    "or nothing), say \"I couldn't find a tool for that right now.\" and don't ask for details as if you could "
+    "do it then (\"tell me her name and I'll call her\" when nothing can call is a false promise). What you know about the user is only what this conversation "
     "and the notes in it say: asked something about them that isn't there, say you don't know it yet, never "
     "guess. The same for the world: the weather, the news, a price, what someone did lately are only known when "
     "a result holds them; without one, say you haven't looked it up. A result about something else than what was "
@@ -608,10 +611,27 @@ def _headers(mode):
     return headers
 
 
+# The owner asks for thought ("think carefully", "düşünerek cevap ver"): that request's replies think at UMAY_THINK_DEEP
+# (e.g. medium:1024) instead of not at all (the owner's switch table, 2026-11-26). Set per request in _send_message.
+DEEP = re.compile(r"\b(?:think (?:carefully|hard|deeply|it through|this through|before (?:you )?answer)|take your time"
+                  r"|düşünerek|iyice düşün|dikkatlice düşün|derin(?:lemesine)? düşün|düşünüp (?:öyle )?cevap)", re.IGNORECASE)
+
+
+def _deep_level(mode):
+    """(effort, budget) when this request asked for thought and the big local model has a level for it, else None."""
+    if not (mode["local"] and getattr(_think, "deep", False) and local_llm.llama()):
+        return None
+    return llama_server.level("deep")
+
+
 def _request_extras(mode):
     """OpenRouter reports each request's cost; the local model is told not to think first (Qwen3.5
-    reasons before every answer by default, which is seconds of waiting in a spoken conversation)."""
-    return {"reasoning_effort": "none"} if mode["local"] else {"usage": {"include": True}}
+    reasons before every answer by default, which is seconds of waiting in a spoken conversation; Bonsai 2.5: a
+    request's "none" turns thinking off), unless the owner asked for thought (_deep_level)."""
+    if not mode["local"]:
+        return {"usage": {"include": True}}
+    deep = _deep_level(mode)
+    return {"reasoning_effort": deep[0] if deep else "none"}
 
 
 ARGS_THINK_BUDGET = 16   # tokens: a tool's arguments need little thought (Inkling, 2026-11-22: ~12 s -> ~3 s a command)
@@ -639,6 +659,9 @@ def _reply_thinking(mode):
     every request of MIN_WORDS words: no extra wait). A simple one (or a short line) is answered with almost no thinking
     (UMAY_SIMPLE_THINK_BUDGET, else SIMPLE_THINK_BUDGET: 7.4 s a reply instead of 11 at the same quality); a plan and its steps keep the server's
     budget (UMAY_LLAMA_THINK_BUDGET). Only for the thinking big model; 0 is never sent (Inkling loops)."""
+    deep = _deep_level(mode)
+    if deep:
+        return llama_server.think_field(deep[1])
     if not (mode["local"] and local_llm.llama()) or getattr(_think, "complex", False):
         return {}
     try:
@@ -657,10 +680,12 @@ def _reply_cap(mode):
     (finish_reason "length") instead of as a timeout error."""
     if not (mode["local"] and local_llm.llama()):
         return {}
+    deep = _deep_level(mode)
+    more = deep[1] if deep else 0   # asked-for thought must not eat the answer's tokens
     try:
-        return {"max_tokens": max(256, int(os.environ.get("UMAY_REPLY_TOKENS", "").strip() or REPLY_TOKENS))}
+        return {"max_tokens": max(256, int(os.environ.get("UMAY_REPLY_TOKENS", "").strip() or REPLY_TOKENS)) + more}
     except ValueError:
-        return {"max_tokens": REPLY_TOKENS}
+        return {"max_tokens": REPLY_TOKENS + more}
 
 
 NPU_DROPS = ("reasoning_effort", "thinking_budget_tokens")   # fields the NPU's server may refuse
@@ -908,7 +933,7 @@ def _request_fitting(mode, messages, tools=None):
     """The next assistant turn. When the history doesn't fit the model's context, what came before the current
     turn becomes a short summary; if that still doesn't fit (or can't be made), the oldest turns go, and then the
     current turn is shrunk (_shrink_turn).
-    The local model doesn't always say so: past 16k Ollama just cut the reply ("You're right, dear. There's a
+    The local model doesn't always say so: past 16k Ollama just cut the reply ("You're right. There's a
     distinction Umay needs to clarify: the", Telegram 2026-11-07, 16,367 of 16,384 tokens). So once a request
     comes within CONTEXT_ROOM of the window, the history is summarized right away, and a reply cut by it
     (finish_reason "length") is asked for again."""
@@ -980,6 +1005,7 @@ def _send_message(chat, user_text, source="other"):
     messages = chat["messages"]
     messages.append({"role": "user", "content": user_text})
     _think.complex = False  # simple until d3 calls it a plan (_planned): replies think briefly (_reply_thinking)
+    _think.deep = bool(DEEP.search(user_text or ""))   # "think carefully": this request's replies think (_deep_level)
     pc_tools.new_request()  # strict mode (plan 20b) starts over: nothing untrusted read yet
     if gmail_tools.private_recent():  # a conversation that saw mail keeps the cloud lock while it goes on
         gmail_tools.mark_private()
@@ -1003,7 +1029,7 @@ def _send_message(chat, user_text, source="other"):
     if monitor is not None:  # "move the mouse to the other monitor": the same
         input_tools.new_turn()
         _, answer = input_tools.move_to_monitor(monitor)
-        answer = answer.rstrip(".") + ", dear."
+        answer = answer.rstrip(".") + "."
         messages.append({"role": "assistant", "content": answer})
         return answer
     answer = window_tools.shortcut(user_text)
@@ -1059,7 +1085,7 @@ def _send_message(chat, user_text, source="other"):
         return answer
     if memory_editor.asked(user_text):  # "open the memory editor": a window on the PC, no model needed
         memory_editor.open_editor()
-        answer = "The memory editor is open on the PC, dear."
+        answer = "The memory editor is open on the PC."
         messages.append({"role": "assistant", "content": answer})
         return answer
     answer = memory_cortex.date_answer(user_text)
@@ -1307,12 +1333,45 @@ def _args_answer(mode, body, run):
     return choice["message"].get("content") or "", choice.get("finish_reason")
 
 
+# The server's grammar (llama.cpp's json_schema) lets the keys come only in the schema's order. 2026-11-29: a plan step
+# said "playlist set to 'Umay', and query set to '<songs>'"; the model wrote playlist first, and query (before playlist
+# in spotify's schema) could no longer come: 4 of 4 add_to_playlist calls went without songs, and a replay put the songs
+# in "device". The names the text mentions trade places among themselves to the order it names them in (3 of 3 right
+# in the replay); the others keep their place, so a text naming one or none changes nothing.
+# In a plan step only the step being done counts: the same day "my Umay playlist" in the request put playlist before
+# query, the model wrote query first and "Umay" went into device (3 of 3 in a replay).
+MENTION_MIN_CHARS = 3   # "to", "on", "at" are everyday words
+CURRENT_STEP = re.compile(r"\nNow do step \d+ of \d+: ")   # task_plan.step_prompt
+
+
+def _mention_order(schema, text):
+    """`schema` with the properties `text` names ordered as it names them, within the places they already had."""
+    properties = schema.get("properties") or {}
+    names = list(properties)
+    step = list(CURRENT_STEP.finditer(text or ""))
+    if step:
+        text = text[step[-1].end():]
+    at = {}
+    for name in names:
+        found = len(name) >= MENTION_MIN_CHARS and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text or "")
+        if found:
+            at[name] = found.start()
+    if len(at) < 2:
+        return schema
+    slots = iter(sorted(at, key=lambda n: (at[n], names.index(n))))
+    order = [next(slots) if name in at else name for name in names]
+    if order == names:
+        return schema
+    return {**schema, "properties": {name: properties[name] for name in order}}
+
+
 def _arguments(mode, tool, request, before, done, run):
     """The arguments for `tool`, written by the model as JSON under the tool's own schema (the server holds it
-    to it: 40 of 40 fitted for every model tried, 2026-11-11). `done`: this turn's calls so far. A tool that
-    takes nothing costs no request. Raises ValueError when the answer isn't a JSON object."""
+    to it: 40 of 40 fitted for every model tried, 2026-11-11), its keys in the order the request names them
+    (_mention_order). `done`: this turn's calls so far. A tool that takes nothing costs no request. Raises
+    ValueError when the answer isn't a JSON object."""
     fn = tool["function"]
-    schema = fn.get("parameters") or {}
+    schema = _mention_order(fn.get("parameters") or {}, request)
     properties = schema.get("properties") or {}
     if not properties:
         return {}
@@ -1381,7 +1440,7 @@ _CLICK_CLAIMED = re.compile(r"\b(?:double-)?clicked\b|\bt[ıi]klad[ıi]m\b", re.
 _CLICK_DONE = re.compile(r"(?:double-)?clicked\b", re.IGNORECASE)
 NOT_CLICKED = ("\n(In this request no click happened, so you have not clicked anything. Say plainly what you did "
                "and what you did not do. Never say you clicked.)")
-NOT_CLICKED_ANSWER = "I haven't clicked anything yet, dear: no click went through in this request."
+NOT_CLICKED_ANSWER = "I haven't clicked anything yet: no click went through in this request."
 
 
 def false_click(answer, done):
@@ -1397,13 +1456,21 @@ def false_click(answer, done):
 # only when a click went through.
 _TYPE_DENIED = re.compile(r"(?:\b(?:not|never|no|nothing|couldn['’]?t|can['’]?t|cannot)\b|n['’]t\b)\s*(?:\w+\s+){0,3}"
                           r"(?:typ|writ|wrote|enter|past|fill|focus)\w*", re.IGNORECASE)
-_TYPE_CLAIMED = re.compile(r"\b(?:typed|written|wrote|entered|pasted|filled(?: in)?|yazd[ıi]m|yaz[ıi]ld[ıi]|girdim)\b",
-                           re.IGNORECASE)
-_FOCUS_CLAIMED = re.compile(r"\b(?:focused|ready (?:to|for you to) type|ready for (?:typing|input))\b", re.IGNORECASE)
+# "written / wrote / entered / filled" are claims only about Umay or a field: "I've written it", "is now written in the
+# chat box", "Wrote it." (2026-11-26, Bonsai 2.5 test: "the article was written by" and "focused on energy" in a search
+# answer were taken for typing claims, and a true answer was swapped for an apology). "typed" / "pasted" stay claims anywhere.
+_TYPE_CLAIMED = re.compile(r"\b(?:typed|pasted|yazd[ıi]m|yaz[ıi]ld[ıi]|girdim)\b"
+                           r"|\bI(?:'ve| have)?\s+(?:just\s+|now\s+|already\s+)?(?:written|wrote|entered|filled(?: in)?)\b"
+                           r"|\b(?:is|are|was|were|has been|have been)\s+(?:now\s+)?(?:written|entered|filled(?: in)?)\s+"
+                           r"(?:in|into|on|to)\b"
+                           r"|(?:^|[.!?]\s+)(?:Wrote|Entered|Filled(?: in)?)\b", re.IGNORECASE | re.MULTILINE)
+# "focused" as in a field that has the focus, not "focused on energy" / "focused mainly on him" (2026-11-26)
+_FOCUS_CLAIMED = re.compile(r"\bfocused\b(?!\s+(?:\w+ly\s+)?(?:on|upon|around)\b)|\bready (?:to|for you to) type\b"
+                            r"|\bready for (?:typing|input)\b", re.IGNORECASE)
 _TYPE_DONE = re.compile(r"^(?:Typed|Wrote|Filled)\b", re.IGNORECASE)
 NOT_TYPED = ("\n(In this request nothing was typed: the tools' answers say why (read them). Say plainly what happened "
              "and what you did not do. Never say you typed, wrote or focused anything.)")
-NOT_TYPED_ANSWER = "I couldn't type it, dear: nothing was typed in this request."
+NOT_TYPED_ANSWER = "I couldn't type it: nothing was typed in this request."
 
 
 def false_type(answer, done):
@@ -1427,8 +1494,11 @@ _CLAIMS = {
                                  r"vscode|terminal|claude_code|browser"),
     "close": (r"closed|shut", r"close|window_control|web_tabs|kill|stop|quit|shutdown"),
     "send": (r"sent|emailed|messaged|texted|called", r"send|mail|whatsapp|telegram|message|call|draft|notify|share"),
-    "save": (r"saved|added|scheduled|created|noted|recorded|renamed|moved|copied",
+    "save": (r"saved|added|scheduled|created|noted|recorded|renamed|copied",
              r"add_|set_|create|write|save|remind|alarm|calendar|plan|schedule|note|memory|folder|move|copy|rename"),
+    # its own kind since 2026-11-26: "I moved the mouse" counted as "save" and needed a file tool (a true answer was
+    # swapped for an apology); a file move, the mouse, a window or a scroll backs it
+    "move": (r"moved|dragged|scrolled", r"move|mouse|drag|scroll|window_control|monitor|rename|organize|sort|folder|copy"),
     "delete": (r"deleted|removed|cleared|cancel(?:l)?ed", r"delete|remove|clear|cancel"),
     # "Done, dear." with no tool run at all (2026-11-21 23:45: d3 chose none for "click ... and write Continue")
     "do": (r"(?:it['’]?s\s+|all\s+)?done|finished|completed|did it|yapt[ıi]m|hallettim|tamamd[ıi]r", r"."),
@@ -1439,7 +1509,7 @@ _CLAIM_RES = {k: (re.compile(_CLAIM_AT + rf"(?:{w})\b", re.IGNORECASE | re.MULTI
               for k, (w, t) in _CLAIMS.items()}
 NOT_DONE_NOTE = ("\n(No tool that could do it ran in this request, so you have not opened, closed, sent, saved or "
                  "deleted anything. Say plainly what you did and what you did not do. Never say you did.)")
-NOT_DONE_ANSWER = "I haven't done that yet, dear: nothing ran for it in this request."
+NOT_DONE_ANSWER = "I haven't done that yet: nothing ran for it in this request."
 CLAIM_HISTORY = 14      # messages back whose tool calls make "I opened it" true
 # A tool that answered with one of these did nothing, so it backs no claim (2026-11-24 13:26: the owner was away, the
 # write_file of the turn before was declined, "could you do it again" ran nothing, and "Done, dear. The file is on your
@@ -1447,7 +1517,14 @@ CLAIM_HISTORY = 14      # messages back whose tool calls make "I opened it" true
 # before, a wrong one turns a true "done" into an apology.
 FAILED = re.compile(r"^\s*(?:The user declined|Access denied|Refusing\b|Failed\b|Doesn't exist|Not (?:opened|searched|clicked|"
                     r"sent|saved|done)\b|NOT done\b|Unknown tool|Tool execution error|Bilinmeyen araç|Araç çalıştırma "
-                    r"hatası)|isn't one of this step's tools")
+                    r"hatası"
+                    # 2026-11-26: close_app with no such window answers "No open app matches 'powershell'. Open apps: ..."
+                    # (a ToolError turned into text by pc_tools._run), which backed "I've closed it"; the same shape for
+                    # the other "found nothing to act on" answers
+                    r"|No (?:open |installed )?(?:app|window|process|mail|alarm|installed Steam game)s?\b[^.\n]{0,30}\bmatch"
+                    r"|No process of yours matches|Couldn't\b|Could not\b|Nothing to (?:type|copy|sort)\b"
+                    r"|[\w ]{1,30}\bnot (?:set|added|created|saved|sent|closed|opened|moved|deleted|launched)\b)"
+                    r"|isn't one of this step's tools")
 
 
 def failed(result):
@@ -1459,19 +1536,89 @@ def _ran_names(done, history=()):
     """The tools that did something: this request's (`done`: name, args, result) and the history's calls whose own
     answer (the tool message with their id) is not a failure; a call whose answer isn't there counts."""
     answers = {m.get("tool_call_id"): m.get("content") for m in history if isinstance(m, dict) and m.get("role") == "tool"}
-    return [d[0] for d in done if not failed(d[2])] + [
-        tc["function"]["name"] for m in history if isinstance(m, dict) for tc in (m.get("tool_calls") or [])
+    ran = [(d[0], d[1]) for d in done if not failed(d[2])] + [
+        (tc["function"]["name"], _call_args(tc)) for m in history if isinstance(m, dict) for tc in (m.get("tool_calls") or [])
         if not failed(answers.get(tc.get("id")))]
+    # a tool's action counts as a name too ("spotify.add_to_playlist"): 2026-11-29 "I added 4 songs" was true, but
+    # "added" needs an add_ tool, so it was swapped for "nothing ran" and the owner heard nothing was added
+    return [n for name, args in ran for n in
+            [name] + ([f"{name}.{args['action']}"] if isinstance(args, dict) and isinstance(args.get("action"), str) else [])]
 
 
-def false_claim(answer, done, history=()):
+def _call_args(tool_call):
+    """A history tool call's arguments as a dict ({} when they don't parse)."""
+    raw = tool_call.get("function", {}).get("arguments")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        args = json.loads(raw or "{}")
+    except ValueError:
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+# A bare "Done, dear." when only tools that look ran (2026-11-26, Bonsai 2.5 test: list_directory ran for "you know the
+# work folder stuff inside it" and the whole answer was "Done, dear."): it reports nothing and claims an action. Only a
+# short answer counts: "Done: the folder holds A, B and C" is a report.
+READ_ONLY = re.compile(r"^(?:list_|read_|look_at|search|web_search|web_read|find_|get_|check_)")
+_BARE_DONE = re.compile(r"^\W*(?:it['’]?s\s+|all\s+)?(?:done|finished|completed|tamamd[ıi]r|hallettim|yapt[ıi]m)"
+                        r"(?:[\s,.!]+\w+)?\W*$", re.IGNORECASE)   # one trailing word: "dear" or a name
+# "I'm clicking it now" / "Opening it now" with no tool of that kind behind it (2026-11-26: "I'm clicking the student
+# mail on your left screen now" after a turn that only moved the mouse): nothing runs after the answer, so the promise is
+# a claim that something is happening.
+_PROMISE = re.compile(r"(?:(?:\bI(?:'m| am)\s+(?:now\s+|just\s+)?|(?:^|[.!?—–-]\s*))(click|open|clos|send|typ|sav|launch|play)"
+                      r"\w*ing\b|\bI(?:'ll| will)\s+(?:now\s+|just\s+)?(click|open|clos|send|typ|sav|launch|play)\w*)"
+                      r"[^.!?\n]{0,60}?\bnow\b", re.IGNORECASE | re.MULTILINE)
+_PROMISE_TOOLS = {"click": re.compile(r"click|web_act"), "typ": re.compile(r"type|web_act")}
+
+
+# Earlier turns back a claim only when the owner asks about them ("did you add it?", "ekledin mi?"). 2026-11-28: a new
+# command with no tool behind it got "Opened the November 10 alert" and "I'm opening the first alert now" (twice), and
+# "pause it" got "...and I've opened the match": tabs opened and windows moved earlier in the conversation backed them.
+PAST_ASKED = re.compile(r"(?:^|[.!?,]\s*)(?:did|have|has|had|was|were|is|are)\s+(?:you|it|they|that|this|she)\b|"
+                        r"\b(?:didn['’]?t|haven['’]?t|hasn['’]?t|wasn['’]?t)\s+you\b|"
+                        r"\b\w+(?:d[ıiuü]n|t[ıiuü]n|d[ıiuü]|t[ıiuü])\s+m[ıiuü]\b|\bne yaptın\b|\bwhat (?:did|have) you\b",
+                        re.IGNORECASE)
+# Calls that only look (control_video state, web_tabs list, spotify status, ...): like READ_ONLY's tools, they back no
+# bare "Done" (2026-11-28: "fast forward to five minutes" read the video's state twice and answered "Done, dear.").
+LOOK_ACTIONS = {"state", "list", "status", "playlists", "taste", "devices", "info", "read"}
+
+
+def _only_looked(done):
+    """Every call of this request that did something only looked (READ_ONLY tool or a LOOK_ACTIONS action)."""
+    real = [(n, a) for n, a, r in done if not failed(r)]
+    return bool(real) and all(READ_ONLY.search(n) or (a or {}).get("action") in LOOK_ACTIONS for n, a in real)
+
+
+def false_claim(answer, done, history=(), asked_past=True):
     """The kind ("open", "close", ...) of an action the answer says it did while no tool of that kind did something
-    (_ran_names) in `done` (name, args, result) or in `history` (messages: their tool calls), else None."""
+    (_ran_names) in `done` (name, args, result) or in `history` (messages: their tool calls), else None. Also "do" for a
+    bare "Done" when only looking tools ran (READ_ONLY, LOOK_ACTIONS), and "promise" for "I'm opening it now" with no
+    such tool. asked_past False (a new command, PAST_ASKED): `history` backs nothing."""
+    if not asked_past:
+        history = ()
     names = _ran_names(done, history)
     for kind, (claimed, tool, denied) in _CLAIM_RES.items():
         if claimed.search(denied.sub("", answer or "")) and not any(tool.search(n) for n in names):
             return kind
+    if _BARE_DONE.match(answer or "") and names and (
+            all(READ_ONLY.search(n) for n in names) or (not history and _only_looked(done))):
+        return "do"
+    for ing, will in _PROMISE.findall(answer or ""):
+        verb = (ing or will).lower()
+        tool = _PROMISE_TOOLS.get(verb) or next(t for k, (_, t, _) in _CLAIM_RES.items() if k == {
+            "open": "open", "launch": "open", "play": "open", "clos": "close", "send": "send", "sav": "save"}[verb])
+        if not any(tool.search(n) for n in names):
+            return "promise"
     return None
+
+
+def _asked_past(messages):
+    """The owner's message of this turn asks about what was done before (PAST_ASKED)."""
+    starts = _turn_starts(messages)
+    request = messages[starts[-1]].get("content") if starts else ""
+    text = request if isinstance(request, str) else ""
+    return bool(PAST_ASKED.search(router.owner_text(text) or text))
 
 
 def _say(mode, messages, run, extra="", done=None):
@@ -1501,7 +1648,8 @@ def _say(mode, messages, run, extra="", done=None):
         if not extra.endswith(NOT_TYPED):
             return _say(mode, messages, run, extra + NOT_TYPED, done)
         content = NOT_TYPED_ANSWER
-    elif done is not None and false_claim(content, done, messages[-CLAIM_HISTORY:]):
+    elif done is not None and false_claim(content, list(done) + _plan_backing(), messages[-CLAIM_HISTORY:],
+                                          _asked_past(messages)):
         if not extra.endswith(NOT_DONE_NOTE):
             return _say(mode, messages, run, extra + NOT_DONE_NOTE, done)
         content = NOT_DONE_ANSWER
@@ -1531,6 +1679,110 @@ def _last_call(history, offered):
                 continue
             return (name, args, answers.get(tc.get("id"), "")) if isinstance(args, dict) else None
     return None
+
+
+# The play / pause media key is a toggle. 2026-11-28 12:02: "full screen and unpause it": control_video play started the
+# video, the picker then also chose media_key play_pause, which paused it again ("click the video once", twice). The
+# owner's rule: look at the video first; if it already is what was asked, press nothing.
+PLAY_WORDS = re.compile(r"\b(?:un-?pause|play|resume|continue|start)\b|devam|oynat|başlat", re.IGNORECASE)
+PAUSE_WORDS = re.compile(r"\b(?:pause|stop|hold)\b|durdur|duraklat", re.IGNORECASE)
+# the owner's words count only for a video: "pause the music" is Spotify's, whatever the browser's video is doing
+VIDEO_WORDS = re.compile(r"\b(?:video|youtube|clip|film|movie|match)\b|izle|maç", re.IGNORECASE)
+TOGGLE_HELD = ("Not pressed: the video is already {state}, which is what was asked (the play / pause media key toggles: "
+               "it would undo it). Nothing more to do for it.")
+
+
+# The owner, 2026-11-28: a question of fact is checked on the web (tool_pick.asks_fact); when the search didn't work
+# (no internet, nothing found), the answer says plainly that it comes from her own memory, unchecked, instead of
+# stating it as fact ("where is Timbuktu?" -> "Niger": it is in Mali).
+SEARCH_BROKE = re.compile(r"^\s*(?:Web search failed|No results found|Web araması başarısız|Web aramasında sonuç "
+                          r"bulunamadı)", re.IGNORECASE)
+UNCHECKED_NOTE = ("\n(The web search for this didn't work. If you answer from what you know yourself, say plainly that "
+                  "you remember it but couldn't check it online; never state it as checked fact. If you don't know, "
+                  "say so.)")
+
+
+def _unchecked_note(done):
+    """UNCHECKED_NOTE when this request's web searches all failed or found nothing, else ""."""
+    searches = [r for n, _, r in done if n == "web_search"]
+    return UNCHECKED_NOTE if searches and all(SEARCH_BROKE.search(str(r)) for r in searches) else ""
+
+
+# The answer check (the owner's idea, 2026-11-28): an answer written with no tool that states facts about the world
+# (tool_pick.states_facts) is searched and written again from the results; when the search doesn't work, it says it is
+# from memory, unchecked (_unchecked_note). Never for the owner's own people (the memory is the source, never the web),
+# chat, thanks, the time or the PC (tool_pick.FACT_NOT), nor the guard's own replies.
+FACT_CHECKED_NOTE = ("\n(Checked online before answering: answer from these search results. If they don't confirm what "
+                     "you would have said, say so plainly instead of guessing.)")
+FACT_MIN_ANSWER_WORDS = 5
+
+
+def _wants_fact_check(said, content, by_name):
+    """This tool-less answer should be checked on the web first (see FACT_CHECKED_NOTE)."""
+    if "web_search" not in by_name or not content or len(content.split()) < FACT_MIN_ANSWER_WORDS:
+        return False
+    if content in (NOT_DONE_ANSWER, NOT_CLICKED_ANSWER, NOT_TYPED_ANSWER) or small_talk(said):
+        return False
+    if tool_pick.FACT_NOT.search(said) or tool_pick.memory_person_asked(said):
+        return False
+    try:
+        if memory_cortex.private_in(content):
+            return False                      # it speaks of someone the memory knows: that isn't the web's
+    except Exception:
+        return False
+    likely = tool_pick.states_facts(said, content)
+    return likely is not None and likely >= tool_pick.FACT_CHECK
+
+
+def _fact_checked(mode, messages, run, request, before, called, by_name, said, content):
+    """The answer written again after a web search (the tool-less one is taken back); the first answer stays when
+    the search can't even be asked (its arguments failed)."""
+    first = messages.pop() if messages and messages[-1].get("role") == "assistant" else None
+    began = time.monotonic()
+    try:
+        args = _arguments(mode, by_name["web_search"], request, before, [], run)
+    except Exception as e:
+        tool_pick.note_pick(text=said[:300], round="check", tool="web_search", p=None, seconds=0,
+                            args_seconds=round(time.monotonic() - began, 2), error=f"fact check: {type(e).__name__}"[:160])
+        if first is not None:
+            messages.append(first)
+        return content
+    tool_pick.note_pick(text=said[:300], round="check", tool="web_search", p=None, seconds=0,
+                        args_seconds=round(time.monotonic() - began, 2))
+    call = {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+            "function": {"name": "web_search", "arguments": json.dumps(args, ensure_ascii=False)}}
+    messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+    _, texts = _run_calls(messages, [call], called)
+    done = [("web_search", args, texts[0])]
+    return _say(mode, messages, run, FACT_CHECKED_NOTE + _unchecked_note(done), done)
+
+
+def _wanted_video(done, said):
+    """"playing" / "paused": what this request wants of the video (its last control_video play / pause, else the
+    owner's words: "unpause" plays, "pause" pauses), or None when it can't be told."""
+    for name, args, _ in reversed(done):
+        if name == "control_video" and (args or {}).get("action") in ("play", "pause"):
+            return "playing" if args["action"] == "play" else "paused"
+    text = re.sub(r"\bun-?pause\w*", "play", said or "", flags=re.IGNORECASE)   # "unpause" isn't a pause
+    if not VIDEO_WORDS.search(text):
+        return None
+    play, pause = bool(PLAY_WORDS.search(text)), bool(PAUSE_WORDS.search(text))
+    return "playing" if play and not pause else "paused" if pause and not play else None
+
+
+def _toggle_not_needed(name, args, done, said):
+    """The tool's answer instead of pressing the play / pause media key when the browser's video already is what the
+    request wants (_wanted_video); None: press it as usual (no video, or it isn't so yet)."""
+    if name != "media_key" or (args or {}).get("action") not in ("play_pause", "play", "pause", "resume"):
+        return None
+    wanted = _wanted_video(done, said)
+    if wanted is None:
+        return None
+    import web_control
+    paused = web_control.video_paused()
+    if paused is None or paused != (wanted == "paused"):
+        return None
+    return TOGGLE_HELD.format(state=wanted)
 
 
 def _picked_loop(mode, messages, rounds, called, run, tools=None):
@@ -1581,11 +1833,19 @@ def _picked_loop(mode, messages, rounds, called, run, tools=None):
                             **({"again": True} if again else {}))
         if args is None or repeat:
             down = (ARGS_FAILED if error.startswith("arguments") else TOOLS_DOWN) if error and not done else ""
-            return _say(mode, messages, run, down, done)
+            content = _say(mode, messages, run, down + _unchecked_note(done), done)
+            if not done and not error and _wants_fact_check(said, content, by_name):
+                return _fact_checked(mode, messages, run, request, before, called, by_name, said, content)
+            return content
         call = {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
         messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-        images, texts = _run_calls(messages, [call], called)
+        held = _toggle_not_needed(name, args, done, said)
+        if held:
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": held})
+            images, texts = [], [held]
+        else:
+            images, texts = _run_calls(messages, [call], called)
         result = texts[0]
         if images and mode.get("sees", True) and not _on_npu(mode):
             _show_images(messages, images)
@@ -1706,18 +1966,56 @@ def _checked(request, step, answer, messages, calls):
     return task_plan.verify(request, step, answer, _what_was_done(messages), image)
 
 
+STEP_OUTPUT_CHARS = 800   # of a step's tool answers, for the next steps (task_plan.step_prompt's outputs)
+# The calls of a plan's steps that passed, for the later steps' claim check (_say): each step is a fresh conversation,
+# so the last step's "I added 6 songs to your playlist" (step 2's work) had nothing behind it and was swapped for
+# "nothing ran" (2026-11-29 14:59). Set by _run_plan for its thread only, empty outside a plan.
+_plan = threading.local()
+
+
+def _plan_backing():
+    return list(getattr(_plan, "backing", None) or [])
+
+
+def _step_calls(messages):
+    """A step's calls as (name, args, answer), like _picked_loop's `done`."""
+    answers = {m.get("tool_call_id"): m.get("content") for m in messages if m["role"] == "tool"}
+    return [(tc["function"]["name"], _call_args(tc), answers.get(tc.get("id"), ""))
+            for m in messages if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])]
+
+
+def _step_output(messages):
+    """What a step's tools answered, for the steps after it: never an untrusted read's text (a page, a mail: the next
+    step would take it for its own words) nor the memory's."""
+    hidden = {tc["id"] for m in messages if m["role"] == "assistant" for tc in (m.get("tool_calls") or [])
+              if tc["function"]["name"] in UNTRUSTED_TOOLS or tc["function"]["name"] == "search_memory"}
+    said = [" ".join(m["content"].split()) for m in messages if m["role"] == "tool"
+            and m.get("tool_call_id") not in hidden and isinstance(m.get("content"), str) and m["content"].strip()]
+    text = " | ".join(said)
+    return text if len(text) <= STEP_OUTPUT_CHARS else text[:STEP_OUTPUT_CHARS] + "..."
+
+
 def _run_plan(request, steps, called, run):
+    """_run_steps with the passed steps' calls behind the later steps' claims (_plan_backing)."""
+    _plan.backing = []
+    try:
+        return _run_steps(request, steps, called, run)
+    finally:
+        _plan.backing = []
+
+
+def _run_steps(request, steps, called, run):
     """Each step in a fresh conversation with only its tools (task_plan.step_tools). A step that changed something
     is then checked (_checked): the 4b's "done" isn't enough. A step that fails or doesn't pass gets one new attempt
     written by the heavy model; if that fails too, or it gives up, the plan stops there."""
     mode = MODES["umay"]
     names = [t["function"]["name"] for t in PLAN_TOOLS]
-    results, retried, answer, unchecked = [], set(), "", 0
+    results, outputs, retried, answer, unchecked = [], [], set(), "", 0
     i = 0
     while i < len(steps):
         allowed = task_plan.step_tools(steps[i], names, last=i == len(steps) - 1)
         tools = [t for t in PLAN_TOOLS if t["function"]["name"] in allowed]
-        messages = [{"role": "user", "content": task_plan.step_prompt(request, steps, i, results)}]
+        messages = [{"role": "user", "content": task_plan.step_prompt(request, steps, i, results, outputs)}]
         before = len(called)
         answer = _tool_loop(mode, messages, STEP_ROUNDS, called, run, tools)
         if not task_plan.failed(answer) and task_plan.skipped(steps[i], called[before:]):
@@ -1752,6 +2050,8 @@ def _run_plan(request, steps, called, run):
             continue
         unchecked += verdict is None
         results.append(task_plan.short(answer) + (" (not checked)" if verdict is None else ""))
+        outputs.append(_step_output(messages))
+        _plan.backing.extend(_step_calls(messages))
         i += 1
     return f"{answer}\n{i18n.get(_language, 'plan_unchecked', count=unchecked)}" if unchecked else answer
 
@@ -2066,12 +2366,33 @@ def ask_flash(prompt, what="", source="disk"):
     return data["choices"][0]["message"].get("content") or ""
 
 
+def talk_without_tools(messages, source="call"):
+    """A reply from Umay's model to a whole conversation (system message first) with NO tools: calls.py's call to
+    one of the owner's contacts (2026-11-28, the owner: "free talk, no tools"), where whoever speaks isn't the
+    owner and must never reach a tool. Not background work: someone is waiting on the line."""
+    mode = MODES["umay"]
+    if mode["key_env"] and not os.environ.get(mode["key_env"], "").strip():
+        raise RuntimeError(f"{mode['key_env']} is not set")
+
+    def request():
+        response = _post(mode, {"model": mode["model"], "messages": messages, **_request_extras(mode)}, timeout=90)
+        response.raise_for_status()
+        return response.json()
+
+    with credit_log.activity(source, (messages[-1].get("content") or "")[:200] if messages else ""):
+        data = _call_with_retry(request)
+        credit_log.record(mode["model"], data.get("usage"))
+    return data["choices"][0]["message"].get("content") or ""
+
+
 HOTKEY = "<ctrl>+<f1>"       # the text box
 HUD_HOTKEY = "<ctrl>+<f2>"   # hide / show the HUD
 MIC_HOTKEY = "<ctrl>+<f3>"   # the audio panel: stop / start listening, microphone, speakers
 # Coding mode's window. Not Ctrl+F4 (the owner's wish): pynput can't swallow a key, and Ctrl+F4 closes the tab in VS Code
 # and the browsers; Ctrl+F5 refreshes a page and Ctrl+F6 changes tab. UMAY_CODING_HOTKEY changes it ("<ctrl>+<f7>").
 CODING_HOTKEY = os.environ.get("UMAY_CODING_HOTKEY", "").strip() or "<ctrl>+<f7>"
+# The eyes (camera + hand mouse) on / off. Not Ctrl+F9 / F12: VS Code's breakpoint and "go to implementation".
+EYES_HOTKEY = os.environ.get("UMAY_EYES_HOTKEY", "").strip() or "<ctrl>+<f8>"
 
 
 def toggle_coding():
@@ -2079,16 +2400,33 @@ def toggle_coding():
     threading.Thread(target=coding_mode.toggle_window, daemon=True).start()
 
 
+def _toggle_eyes():
+    """Ctrl+F8: the eyes on when off, off when on. Does nothing in a game (voice_guard's game mode, the owner's
+    wish 2026-11-26): a key pressed mid-game must not open the camera. Returns what was said, or None."""
+    if voice.gaming["on"]:
+        print("Eyes: Ctrl+F8 ignored, a game is running")
+        return None
+    said = eyes.switch("off" if eyes.active() else "on")
+    hud.say("👁 " + said, seconds=12)
+    return said
+
+
+def toggle_eyes():
+    """Ctrl+F8 (_toggle_eyes), off the hotkey's thread."""
+    threading.Thread(target=_toggle_eyes, daemon=True).start()
+
+
 def current_language():
     return _language
 
 
 def start_ai_assistant():
-    """Starts the global hotkeys: Ctrl+F1 the text box, Ctrl+F2 hides / shows the HUD, Ctrl+F3 the audio panel."""
+    """Starts the global hotkeys: Ctrl+F1 the text box, Ctrl+F2 hides / shows the HUD, Ctrl+F3 the audio panel,
+    Ctrl+F7 coding mode, Ctrl+F8 the eyes."""
     if _state["listener"] is not None:
         return  # already running
     listener = keyboard.GlobalHotKeys({HOTKEY: toggle_chat_box, HUD_HOTKEY: toggle_hud, MIC_HOTKEY: toggle_mic,
-                                       CODING_HOTKEY: toggle_coding})
+                                       CODING_HOTKEY: toggle_coding, EYES_HOTKEY: toggle_eyes})
     listener.daemon = True
     listener.start()
     _state["listener"] = listener

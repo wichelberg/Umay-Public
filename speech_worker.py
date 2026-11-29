@@ -1,8 +1,7 @@
 """Local speech-to-text (faster-whisper). Runs inside voice_env, not Umay's Python.
 
-voice_env (made by setup_voice_env.py) only holds faster-whisper and ctranslate2; the
-rest, including the CUDA DLLs that ship with torch, comes from Wichelberg's training
-venv. Started and kept alive by voice.py, stopped by it when idle.
+voice_env (made by setup_voice_env.py) holds faster-whisper, its dependencies and the
+cuBLAS/cuDNN wheels for the GPU. Started and kept alive by voice.py, stopped by it when idle.
 
 argv: <models dir> <model name> <language, or "auto">
 stdin: one JSON request per line: {"wav": audio path, "prompt": text or null}
@@ -31,15 +30,26 @@ WINDOW_SECONDS = 30
 BATCH_SIZE = 8
 
 
-def _add_cuda_dlls():
-    """ctranslate2 needs cuBLAS 12 and cuDNN 9; torch (from Wichelberg's venv) ships both."""
+def _cuda_dll_dirs():
+    """Where cuBLAS 12 and cuDNN 9 (ctranslate2 needs both) are: the nvidia-cublas-cu12 / nvidia-cudnn-cu12
+    wheels' bin folders (voice_env holds them since 2026-11-28, when the borrowed training venv was gone), or
+    torch's lib folder (an older voice_env that reads a torch venv through a .pth)."""
+    found = []
+    spec = importlib.util.find_spec("nvidia")
+    for root in (spec.submodule_search_locations or []) if spec else []:
+        found += sorted(str(p) for p in Path(root).glob("*/bin") if p.is_dir())
     spec = importlib.util.find_spec("torch")
-    if spec is None or not spec.submodule_search_locations:
-        return
-    lib = Path(list(spec.submodule_search_locations)[0]) / "lib"
-    if lib.is_dir():
-        os.add_dll_directory(str(lib))
-        os.environ["PATH"] = str(lib) + os.pathsep + os.environ.get("PATH", "")
+    if spec is not None and spec.submodule_search_locations:
+        lib = Path(list(spec.submodule_search_locations)[0]) / "lib"
+        if lib.is_dir():
+            found.append(str(lib))
+    return found
+
+
+def _add_cuda_dlls():
+    for folder in _cuda_dll_dirs():
+        os.add_dll_directory(folder)
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
 
 
 def _model_dir(models_dir, model_name):

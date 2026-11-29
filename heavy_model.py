@@ -164,10 +164,15 @@ def local_think_budget():
         return LOCAL_THINK_BUDGET
 
 
-def _ask_local(prompt, purpose, schema, system):
+def replan_level():
+    """The big local model answers plans and a second, longer-thinking try is set (llama_server.level("replan"))."""
+    return local_llm.llama() and llama_server.level("replan") is not None
+
+
+def _ask_local(prompt, purpose, schema, system, job=None):
     """The local big model's answer (structured with `schema`, else text), or None when it can't give one. It counts
     toward the call budget, goes into heavy_model.log marked local and is part of answering the owner. No scrub:
-    nothing leaves the PC."""
+    nothing leaves the PC. `job` (else `purpose`): its thinking level, llama_server.level (UMAY_THINK_FIX, ..._REPLAN)."""
     _local.calls = calls_used() + 1
     started = time.monotonic()
     own = not local_llm.llama()      # the CPU planner's own server (planner_server), not the big-model backend's
@@ -179,7 +184,9 @@ def _ask_local(prompt, purpose, schema, system):
             if prefix:
                 server.ensure()                     # a stopped server starts first: there is a slot to restore into
                 server.restore_prefix(prefix)
-            think = {} if own else {"think": local_think_budget()}   # a plan, fix or check may think longer than a reply
+            leveled = None if own else llama_server.level(job or purpose)
+            think = ({} if own else {"think": leveled[1], "effort": leveled[0]} if leveled else
+                     {"think": local_think_budget()})   # a plan, fix or check may think longer than a reply
             if schema is not None:
                 answer = server.ask_json(prompt, schema, system=system, timeout=TIMEOUT_S * (1.25 if own else 3), **think)
             else:
@@ -193,13 +200,14 @@ def _ask_local(prompt, purpose, schema, system):
     return answer
 
 
-def ask(prompt, purpose, schema=None, image=None, system=SYSTEM, local=True, cloud=True):
+def ask(prompt, purpose, schema=None, image=None, system=SYSTEM, local=True, cloud=True, job=None):
     """One question to the heavy model. `image`: JPEG bytes it should look at (it reads them from a file named
     in the prompt's `{image}`). Returns the structured answer (with `schema`) or the text; None when there is
     no heavy model, the request's budget is used up, or the call fails. cloud=False: the local model or nothing
-    (task_plan.make for a request about mail: the owner, 2026-11-21, "only gpt-oss sees my mail")."""
+    (task_plan.make for a request about mail: the owner, 2026-11-21, "only gpt-oss sees my mail"). `job`: the local
+    model's thinking level when it isn't the purpose's (task_plan.make's second try: "replan")."""
     if local and is_local(purpose, image) and calls_used() < max_calls():
-        answer = _ask_local(prompt, purpose, schema, system)
+        answer = _ask_local(prompt, purpose, schema, system, job)
         if answer is not None:
             return answer
         # the local model didn't answer (a game, it won't start): the heavy model does, as before

@@ -393,7 +393,7 @@ class Companion:
             f"{self.d['persona']()}\n\n"
             f"Right now you start a conversation with {owner or 'the person you look after'} yourself, without "
             f"being asked ({how}). {when}Tell the facts below in English, in one or two short sentences, the way you "
-            "talk (crisp, Jarvis-like, \"dear\" at most once): the point, not commentary or feelings about it. "
+            "talk (crisp, Jarvis-like): the point, not commentary or feelings about it. "
             "Names exactly as written. Only the facts given: invent nothing (no guesses about the room, their mood or their day), no emoji, no lists. "
             f"{ending}\n\nFacts:\n{facts}\n\nAnswer with only the words you say.")
         try:

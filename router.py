@@ -74,7 +74,7 @@ CATEGORIES = {
     "alarms": (["list_alarms", "add_reminder", "set_alarm_active", "delete_alarm"],
                "v:remind reminder reminders alarm alarms v:wake_up v:turn_off v:turn_on v:disable v:enable"),
     "calendar": (["add_to_calendar", "read_plan_item"], "calendar event events"),
-    "whatsapp": (["whatsapp_chats", "whatsapp_messages", "send_whatsapp_file"],
+    "whatsapp": (["whatsapp_chats", "whatsapp_messages", "send_whatsapp_file", "whatsapp_call"],
                  "whatsapp message messages chat chats v:send v:text"),
     "sleep": (["start_sleep_mode"], "sleep_mode"),
     "news": (["follow_news"], "news newsfeed v:follow v:unfollow"),

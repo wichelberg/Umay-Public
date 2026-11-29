@@ -13,7 +13,8 @@ voice_guard in a game) makes `ensure` refuse, so nothing mid-game can start it a
 .env: UMAY_LLAMA_EXE (llama-server.exe), UMAY_LLAMA_MODEL (the .gguf), UMAY_LLAMA_PORT (52627),
 UMAY_LLAMA_ARGS (DEFAULT_ARGS: where the experts go, MTP, the host prompt cache), UMAY_LLAMA_CONTEXT (24576: the
 planner's prompt, the 71 tools, is ~13k tokens), UMAY_LLAMA_THINK_BUDGET (empty: thinking off; a number: the model's
-default thinking budget), UMAY_LLAMA_VRAM_MB (what a start takes, before the first one measures it). No paths in the
+default thinking budget), UMAY_LLAMA_THINK_EFFORT (the server's default effort with a budget: "none" when empty; Bonsai 2.5
+needs low / medium / xhigh), UMAY_LLAMA_VRAM_MB (what a start takes, before the first one measures it). No paths in the
 code: the repo is public.
 
 Since 2026-11-22 the owner's model is Inkling 2 Mini Uncensored (IQ3_S, its looped layers on the card, llama.cpp b12623),
@@ -106,7 +107,10 @@ def thinking():
     budget = _env("UMAY_LLAMA_THINK_BUDGET")
     if not budget.isdigit() or int(budget) == 0:
         return ["--reasoning", "off"]
-    return ["--reasoning-effort", "none", "--reasoning-budget", budget]
+    # UMAY_LLAMA_THINK_EFFORT (2026-11-26): the server's default effort, "none" when empty (Inkling). Ternary Bonsai 2.5's
+    # template knows only xhigh / medium / low and answers every request without its own effort with an error on "none":
+    # "low" there. A request's own "reasoning_effort": "none" (ai_assistant._request_extras) still turns thinking off.
+    return ["--reasoning-effort", _env("UMAY_LLAMA_THINK_EFFORT", "none"), "--reasoning-budget", budget]
 
 
 def thinks():
@@ -438,28 +442,53 @@ def post_chat(body, timeout=300):
             _state["last"] = time.monotonic()
 
 
-def think_field(budget):
-    """The body field for a request's own thinking budget ({} when the model doesn't think or none is given)."""
-    return {"thinking_budget_tokens": int(budget)} if budget is not None and thinks() else {}
+LEVELS = ("low", "medium", "xhigh")
+LEVEL_BUDGET_DEFAULT = 1024
+
+
+def level(job):
+    """The thinking level of a job, the owner's switch table (2026-11-26, Ternary Bonsai 2.5): UMAY_THINK_<JOB> =
+    "effort:budget" (e.g. "medium:1024"; jobs: fix, replan, coding, research, deep) -> (effort, budget), else None (the
+    job keeps its old budget and the server's effort). Measured: plans at medium:1024 named 84% of Haiku's tools (low:256
+    78%, 2.3x the time); an uncapped level filled the 4096-token cap and gave no plan, so a level always has a budget."""
+    raw = _env(f"UMAY_THINK_{job.upper()}")
+    if not raw or not thinks():
+        return None
+    effort, _, budget = raw.partition(":")
+    effort = effort.strip().lower()
+    if effort not in LEVELS:
+        return None
+    try:
+        return effort, max(16, int(budget))
+    except ValueError:
+        return effort, LEVEL_BUDGET_DEFAULT
+
+
+def think_field(budget, effort=None):
+    """The body fields for a request's own thinking budget and effort ({} when the model doesn't think or neither is
+    given). A request's "reasoning_effort" overrides the server's (Bonsai 2.5: low / medium / xhigh)."""
+    if not thinks():
+        return {}
+    return ({"thinking_budget_tokens": int(budget)} if budget is not None else {}) | ({"reasoning_effort": effort} if effort else {})
 
 
 def _messages(prompt, system):
     return ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
 
 
-def ask_text(prompt, system="", max_tokens=1500, timeout=300, temperature=0.2, think=None):
-    """A plain answer (no tools). `think`: this request's thinking budget (the server's when None). Raises requests'
-    errors / ValueError when the server doesn't give one."""
+def ask_text(prompt, system="", max_tokens=1500, timeout=300, temperature=0.2, think=None, effort=None):
+    """A plain answer (no tools). `think`: this request's thinking budget (the server's when None); `effort`: its level
+    (level()). Raises requests' errors / ValueError when the server doesn't give one."""
     r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": temperature,
-                   **think_field(think)}, timeout)
+                   **think_field(think, effort)}, timeout)
     r.raise_for_status()
     return (r.json()["choices"][0]["message"].get("content") or "").strip()
 
 
-def ask_json(prompt, schema, system="", max_tokens=3000, timeout=300, think=None):
+def ask_json(prompt, schema, system="", max_tokens=3000, timeout=300, think=None, effort=None):
     """An answer that fits `schema` (the server enforces it, enums included), as a dict. `think`: this request's thinking
-    budget. Raises when it doesn't come."""
-    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": 0, **think_field(think),
+    budget, `effort` its level. Raises when it doesn't come."""
+    r = post_chat({"messages": _messages(prompt, system), "max_tokens": max_tokens, "temperature": 0, **think_field(think, effort),
                    "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}},
                   timeout)
     r.raise_for_status()

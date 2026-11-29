@@ -1,5 +1,6 @@
 """Spotify Web API (planned.txt 23b): find and play a song, artist, album or playlist, queue a song, like the
-current song, add it to one of the owner's playlists, list them.
+current song, add songs to one of the owner's playlists (several at once, none twice), list them, and the owner's
+taste (latest liked songs and their artists) to choose songs from.
 
 The music still plays in the Spotify app on the PC: the API is a remote control. A command goes to Spotify's
 servers, which pass it to the app (a "Spotify Connect" device); no browser tab is involved.
@@ -514,23 +515,190 @@ def like(query=None):
     return f"Liked {label('track', item)} (it's in your Liked Songs)."
 
 
-def add_to_playlist(playlist, query=None):
-    if not (playlist or "").strip():
-        return "Say which of your playlists (playlist)."
+# 2026-11-27 (the owner's "add songs you think I'd like" to his own playlist "Umay"): a call with no query added the song
+# that happened to play, "add four songs" made one call, and the same song went in twice. Now: several songs per call
+# ("A; B; C"), none that is already in the playlist, and the playing song only when asked for by name ("current").
+CURRENT = re.compile(r"^\s*(?:current|this|now playing|playing|the current song|this song|the song playing|"
+                     r"bu şarkı|çalan şarkı|çalan)\s*$", re.IGNORECASE)
+MAX_ADD = 10
+
+
+def _playlist_tracks(playlist_id):
+    """The tracks in a playlist, in order; what was read when Spotify stops answering."""
+    tracks, offset = [], 0
+    while offset < 2000:
+        try:
+            page = call("GET", f"/playlists/{playlist_id}/items", {"limit": 50, "offset": offset}) or {}
+        except SpotifyError:
+            break
+        for entry in page.get("items") or []:
+            track = (entry or {}).get("item") or (entry or {}).get("track") or {}   # Feb 2026: "item"; before: "track"
+            if track.get("uri"):
+                tracks.append(track)
+        if not page.get("next"):
+            break
+        offset += 50
+    return tracks
+
+
+def _playlist_uris(playlist_id):
+    """The track uris already in a playlist (so none goes in twice)."""
+    return {track["uri"] for track in _playlist_tracks(playlist_id)}
+
+
+# 2026-11-29: a plan for "add songs I'd like to my playlist Umay" wanted to read the playlist first (to skip doubles),
+# called playlists with playlist="Umay", got only the 49 names and stopped, twice. With a name it now lists that one's songs.
+SHOWN_TRACKS = 60
+
+
+SEARCH_LIMIT = 10
+
+
+def search_list(query, kind="track"):
+    """What Spotify finds for `query` (up to SEARCH_LIMIT), playing nothing: songs to choose from (spotify search)."""
+    if not (query or "").strip():
+        return "Say what to search for (query). Nothing was searched."
+    kind = kind if kind in ("track", "artist", "album", "playlist") else "track"
+    found = search(query, kind, limit=SEARCH_LIMIT)
+    if not found:
+        return f"Spotify found no {kind} for {query!r}."
+    return (f"Spotify's {len(found)} {kind}s for {query!r} (nothing was played): "
+            f"{'; '.join(label(kind, item) for item in found)}.")
+
+
+def playlist_tracks(playlist):
+    """The songs in one of the owner's playlists (playlists with a playlist name)."""
     playlists = my_playlists()
     target = best_name(playlist, playlists)
     if target is None:
         names = ", ".join(p["name"] for p in playlists[:15])
         return f"None of your playlists is called {playlist!r}. Yours: {names}."
-    if query:
-        found = search(query, "track")
-        if not found:
-            return f"Spotify found no song for {query!r}."
-        item = found[0]
+    tracks = _playlist_tracks(target["id"])
+    if not tracks:
+        return f"Your playlist \"{target['name']}\" has no songs."
+    more = f" (and {len(tracks) - SHOWN_TRACKS} more)" if len(tracks) > SHOWN_TRACKS else ""
+    return (f"Your playlist \"{target['name']}\" has {len(tracks)} song{'s' if len(tracks) != 1 else ''}: "
+            f"{'; '.join(label('track', t) for t in tracks[:SHOWN_TRACKS])}{more}. "
+            f"(add_to_playlist skips songs already in it by itself.)")
+
+
+# A whole item that is a format example, not a song: 2026-11-29 the small model copied the tool's own example
+# ("Song A Artist; Song B Artist; ...") into the query, Spotify's search found random songs for each and three
+# non-lofi songs went into the owner's playlist. Only a whole item counts, so "Song 2 Blur" still goes in.
+PLACEHOLDER = re.compile(r"^(?:(?:song|track|title|name)\s*[a-z0-9]?\s*(?:by\s+|-\s*)?(?:artist|singer|band)\s*[a-z0-9]?"
+                         r"|(?:song|track|title|artist)\s*[a-z0-9]?|\.{2,}|…|(?:<[^>]*>\s*)+|(?:\[[^\]]*\]\s*)+)$", re.IGNORECASE)
+# A numbered one inside an item: 14:10 the same day "lofi chill 1 artist 1; lofi chill 2 artist 2; ..." (the step
+# never saw the search's songs) got four random songs in
+PLACEHOLDER_PART = re.compile(r"\bartist\s*(?:\d+|[a-z])\b|\b(?:song|title|track)\s*(?:\d+|[a-z])\s+(?:by\s+|-\s*)?artist\b",
+                              re.IGNORECASE)
+
+
+def _placeholder(item):
+    return bool(PLACEHOLDER.match(item) or PLACEHOLDER_PART.search(item))
+
+
+# Spotify's first hit isn't always the song asked for (2026-11-29: "Tetsuya Komura - Blue Monday" added Sebastian
+# Böhm's techno "Blue Monday", "Lofi Girl - Chillhop Music" added "Luna" by Tenno). A hit counts only when its title
+# (before " - " / "(") is in what was asked, and, when more words were asked than the title, one of its artists is too.
+FILLER_WORDS = {"by", "feat", "ft", "featuring", "with", "and", "the", "x"}
+
+
+def _matching_track(wanted, found):
+    """The first of `found` whose title, and artist when one was named, are in `wanted`; None if none is."""
+    words = fold(wanted).split()
+    joined = f" {' '.join(words)} "
+    for item in found:
+        title = fold(re.split(r"\s+-\s+|\s*[(\[]", item.get("name") or "")[0])
+        if not title or f" {title} " not in joined:
+            continue
+        left = set(words) - set(title.split()) - FILLER_WORDS
+        if not left:
+            return item                                  # only the title was asked
+        # an artist's words all asked, one of them outside the title ("Lofi Chill Electronic Chill": "chill" is both)
+        if any((aw := set(fold(a.get("name")).split())) and aw <= set(words) and aw & left
+               for a in item.get("artists") or []):
+            return item
+    return None
+
+
+def add_to_playlist(playlist, query=None):
+    if not (playlist or "").strip():
+        return "Say which of your playlists (playlist)."
+    if not (query or "").strip():
+        return ("Say which songs to add (query: one song, or several separated by ';'), or query 'current' for the "
+                "song playing now. Nothing was added.")
+    fake = [q.strip() for q in re.split(r"[;\n]", query) if _placeholder(q.strip())]
+    if fake:
+        return (f"Songs not added: the query holds placeholders ({', '.join(repr(f) for f in fake[:3])}), not songs. "
+                "Write the real titles and artists from the earlier search or taste result, separated by ';'.")
+    playlists = my_playlists()
+    target = best_name(playlist, playlists)
+    if target is None:
+        names = ", ".join(p["name"] for p in playlists[:15])
+        return f"None of your playlists is called {playlist!r}. Yours: {names}."
+    have = _playlist_uris(target["id"])
+    if CURRENT.match(query):
+        candidates = [("the song playing now", _current_track())]
     else:
-        item = _current_track()
-    call("POST", f"/playlists/{target['id']}/items", body={"uris": [item["uri"]]})
-    return f"Added {label('track', item)} to your playlist \"{target['name']}\"."
+        candidates = []
+        for wanted in [q.strip() for q in re.split(r"[;\n]", query) if q.strip()][:MAX_ADD]:
+            candidates.append((wanted, _matching_track(wanted, search(wanted, "track"))))
+    added, already, missing, uris = [], [], [], []
+    for wanted, item in candidates:
+        if item is None:
+            missing.append(wanted)
+        elif item["uri"] in have:
+            already.append(label("track", item))
+        else:
+            have.add(item["uri"])
+            uris.append(item["uri"])
+            added.append(label("track", item))
+    if uris:
+        call("POST", f"/playlists/{target['id']}/items", body={"uris": uris})
+    name = target["name"]
+    parts = [f"Added {len(added)} song{'s' if len(added) != 1 else ''} to your playlist \"{name}\": {', '.join(added)}."
+             if added else f"Songs not added to your playlist \"{name}\"."]
+    if already:
+        parts.append(f"Already in it, not added again: {', '.join(already)}.")
+    if missing:
+        parts.append(f"Spotify found no song with that title and artist for: {', '.join(repr(m) for m in missing)} "
+                     "(not added; use the exact names from a search result).")
+    return " ".join(parts)
+
+
+def _liked_tracks(limit=50):
+    """The owner's latest liked songs (up to 100)."""
+    tracks, offset = [], 0
+    while offset < 100:
+        page = call("GET", "/me/tracks", {"limit": limit, "offset": offset}) or {}
+        tracks += [entry["track"] for entry in page.get("items") or [] if entry and entry.get("track")]
+        if not page.get("next"):
+            break
+        offset += limit
+    return tracks
+
+
+def _top_artists(tracks, most=12):
+    """[(name, id)] of the artists most of `tracks` are by."""
+    counts, ids = {}, {}
+    for track in tracks:
+        for artist in track.get("artists") or []:
+            if artist.get("name"):
+                counts[artist["name"]] = counts.get(artist["name"], 0) + 1
+                ids.setdefault(artist["name"], artist.get("id"))
+    return [(n, ids[n]) for n in sorted(counts, key=lambda n: -counts[n])[:most]]
+
+
+def taste(limit=50):
+    """The owner's latest liked songs and the artists most of them are by: what to pick from for "songs I'd like"
+    (Spotify's recommendation endpoints are gone for new apps, February 2026; user-library-read is in SCOPES)."""
+    tracks = _liked_tracks(limit)
+    if not tracks:
+        return "Your Liked Songs are empty, so there is no taste to go by: ask what they like."
+    top = [name for name, _ in _top_artists(tracks)]
+    return (f"From the {len(tracks)} songs you liked last: the artists you like most are {', '.join(top)}. "
+            f"Latest liked songs: {'; '.join(label('track', t) for t in tracks[:20])}. To pick songs you would like, "
+            f"choose other songs by these artists (or close to them), not only these.")
 
 
 def list_playlists():
@@ -549,11 +717,148 @@ def connect():
     return f"Connected to Spotify as {me.get('display_name') or me.get('id') or 'you'}."
 
 
-def run(action, query=None, kind=None, playlist=None, device=None):
+FROM_SEARCH_DEFAULT, FROM_SEARCH_MOST, FROM_SEARCH_PAGES = 5, 10, 3
+# Where the songs come from (2026-11-29 15:37: plain search for "lofi and chill", pages 2-3 past the songs already in
+# the playlist, gave Eminem, Ren, Jay Sean and Tinie Tempah). Other people's playlists can't be read (403 for this app),
+# and artists come without genres; search's genre:"..." filter works ("lo-fi", "chill", "phonk", "metal"). So: each
+# style word as a genre, taken in turns, at most PER_ARTIST a artist; then plain search, a hit only when its title,
+# artist or album has one of the words.
+STYLE_FILLER = {"and", "or", "some", "songs", "song", "music", "tracks", "track", "the", "a", "of", "vibes", "type"}
+GENRE_SPELLING = {"lofi": "lo-fi", "hiphop": "hip hop", "rnb": "r&b", "edm": "edm", "dnb": "drum and bass"}
+PER_ARTIST = 2
+
+
+def _style_words(query):
+    return [w for w in fold(query).split() if w not in STYLE_FILLER] or fold(query).split()
+
+
+def _search_page(q, offset):
+    answer = call("GET", "/search", {"q": q, "type": "track", "limit": 10, "offset": offset}) or {}
+    return [t for t in (answer.get("tracks") or {}).get("items") or [] if t and t.get("uri")]
+
+
+def _style_tracks(query, want, have):
+    """Up to `want` new tracks of the style `query` names (genre filter first, then plain search kept on-style)."""
+    words = _style_words(query)
+    genres = list(dict.fromkeys(GENRE_SPELLING.get(w, w) for w in words))
+    picked, per_artist = [], {}
+
+    def take(track):
+        artist = ((track.get("artists") or [{}])[0].get("name") or "").casefold()
+        if track["uri"] in have or per_artist.get(artist, 0) >= PER_ARTIST:
+            return
+        have.add(track["uri"])
+        per_artist[artist] = per_artist.get(artist, 0) + 1
+        picked.append(track)
+
+    for page in range(FROM_SEARCH_PAGES):
+        lists = [_search_page(f'genre:"{g}"', page * 10) for g in genres]
+        for row in zip(*[lst + [None] * (10 - len(lst)) for lst in lists]):   # one of each genre in turn
+            for track in row:
+                if track and len(picked) < want:
+                    take(track)
+        if len(picked) >= want or not any(lists):
+            break
+    keys = {k.replace(" ", "") for k in set(words) | {fold(g) for g in genres}}   # "lo-fi", "Lo Fi", "lofi" alike
+    for page in range(FROM_SEARCH_PAGES):
+        if len(picked) >= want:
+            break
+        items = _search_page(query, page * 10)
+        for track in items:
+            seen = fold(" ".join([track.get("name") or "", (track.get("album") or {}).get("name") or ""]
+                                 + [a.get("name") or "" for a in track.get("artists") or []])).replace(" ", "")
+            if len(picked) < want and any(k in seen for k in keys):
+                take(track)
+        if len(items) < 10:
+            break
+    return picked
+
+
+def add_from_search(playlist, query=None, count=None):
+    """`count` of Spotify's tracks for `query` (a style or mood) into one of the owner's playlists, in one call: the
+    hits go in by their URIs, none already in it and none twice (spotify add_from_search, 2026-11-29)."""
+    if not (playlist or "").strip():
+        return "Say which of your playlists (playlist)."
+    if not (query or "").strip():
+        return "Say what kind of songs to add (query, e.g. 'lofi chill'). Nothing was added."
+    if ";" in query:                       # song names after all: those are add_to_playlist's
+        return add_to_playlist(playlist, query)
+    try:
+        want = max(1, min(FROM_SEARCH_MOST, int(count or FROM_SEARCH_DEFAULT)))
+    except (TypeError, ValueError):
+        want = FROM_SEARCH_DEFAULT
+    playlists = my_playlists()
+    target = best_name(playlist, playlists)
+    if target is None:
+        names = ", ".join(p["name"] for p in playlists[:15])
+        return f"None of your playlists is called {playlist!r}. Yours: {names}."
+    picked = _style_tracks(query, want, _playlist_uris(target["id"]))
+    name = target["name"]
+    if not picked:
+        return f"Songs not added to your playlist \"{name}\": Spotify found no new song for {query!r}."
+    call("POST", f"/playlists/{target['id']}/items", body={"uris": [t["uri"] for t in picked]})
+    short = "" if len(picked) == want else f" (only {len(picked)} new ones were found)"
+    return (f"Added {len(picked)} song{'s' if len(picked) != 1 else ''} for {query!r} to your playlist \"{name}\"{short}: "
+            f"{', '.join(label('track', t) for t in picked)}.")
+
+
+TASTE_ARTISTS = 10
+
+
+def add_from_taste(playlist, count=None):
+    """`count` songs the owner would likely like into one of their playlists, in one call (spotify add_from_taste,
+    2026-11-29): other songs by the artists of their latest liked songs, found by `artist:"..."` search (top-tracks
+    and recommendations give 403 / are gone for this app), never one they already liked or that is in the playlist,
+    taken from the artists in turns."""
+    if not (playlist or "").strip():
+        return "Say which of your playlists (playlist)."
+    try:
+        want = max(1, min(FROM_SEARCH_MOST, int(count or FROM_SEARCH_DEFAULT)))
+    except (TypeError, ValueError):
+        want = FROM_SEARCH_DEFAULT
+    playlists = my_playlists()
+    target = best_name(playlist, playlists)
+    if target is None:
+        names = ", ".join(p["name"] for p in playlists[:15])
+        return f"None of your playlists is called {playlist!r}. Yours: {names}."
+    liked = _liked_tracks()
+    if not liked:
+        return "Songs not added: your Liked Songs are empty, so there is no taste to go by. Ask what they like."
+    skip = _playlist_uris(target["id"]) | {t["uri"] for t in liked if t.get("uri")}
+    pools = []
+    for name, artist_id in _top_artists(liked, TASTE_ARTISTS):
+        found = _search_page(f'artist:"{name}"', 0)
+        pools.append([t for t in found if t["uri"] not in skip
+                      and any(a.get("id") == artist_id or a.get("name") == name for a in t.get("artists") or [])])
+    picked = []
+    for round_ in range(PER_ARTIST):          # one song an artist, then a second round
+        for pool in pools:
+            while pool and len(picked) < want:
+                track = pool.pop(0)
+                if track["uri"] not in skip:
+                    skip.add(track["uri"])
+                    picked.append(track)
+                    break
+    name = target["name"]
+    if not picked:
+        return f"Songs not added to your playlist \"{name}\": no new songs by the artists you like were found."
+    call("POST", f"/playlists/{target['id']}/items", body={"uris": [t["uri"] for t in picked]})
+    short = "" if len(picked) == want else f" (only {len(picked)} new ones were found)"
+    return (f"Added {len(picked)} song{'s' if len(picked) != 1 else ''} picked from your taste (other songs by artists "
+            f"you like) to your playlist \"{name}\"{short}: {', '.join(label('track', t) for t in picked)}.")
+
+
+def run(action, query=None, kind=None, playlist=None, device=None, count=None):
     """The web actions of spotify_tools.spotify; always a sentence for the model."""
     try:
+        if action == "add_from_taste":
+            return add_from_taste(playlist, count)
+        if action == "add_from_search":
+            return add_from_search(playlist, query, count)
         if action == "find":
             return find_and_play(query, kind or "track", device)
+        if action == "search":
+            return search_list(query, kind or "track")
         if action == "queue":
             return queue(query)
         if action == "like":
@@ -561,7 +866,9 @@ def run(action, query=None, kind=None, playlist=None, device=None):
         if action == "add_to_playlist":
             return add_to_playlist(playlist, query)
         if action == "playlists":
-            return list_playlists()
+            return playlist_tracks(playlist) if (playlist or "").strip() else list_playlists()
+        if action == "taste":
+            return taste()
         if action == "login":
             return connect()
         if action == "devices":

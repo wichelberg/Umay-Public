@@ -68,13 +68,27 @@ def _set_default(device_id, role):
         ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])(ptr)  # Release
 
 
+def _is_cable(device_id):
+    try:
+        return device_id == _find(call_audio.CABLE_EAR, CAPTURE)
+    except RuntimeError:  # no cable installed: nothing is the cable
+        return False
+
+
 def use_for_call():
     """The communication devices become the speakers and CABLE Output (the owner's are saved first)."""
     path = _saved_path()
     if not path.exists():  # else a crashed call's switch: what's saved is still the owner's
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"render": _default(RENDER, COMMUNICATIONS),
-                                    "capture": _default(CAPTURE, COMMUNICATIONS)}), encoding="utf-8")
+        capture = _default(CAPTURE, COMMUNICATIONS)
+        # The cable is never "the owner's" microphone: 2026-11-28 it was still the communications microphone long
+        # after a call (one that ended without restoring), so each call saved and "restored" the cable, and the
+        # owner's own WhatsApp calls, set to the communications device, would have sent silence. Their default
+        # microphone is saved instead.
+        if _is_cable(capture):
+            capture = _default(CAPTURE, CONSOLE)
+        path.write_text(json.dumps({"render": _default(RENDER, COMMUNICATIONS), "capture": capture}),
+                        encoding="utf-8")
     _set_default(_default(RENDER, CONSOLE), COMMUNICATIONS)
     _set_default(_find(call_audio.CABLE_EAR, CAPTURE), COMMUNICATIONS)
 

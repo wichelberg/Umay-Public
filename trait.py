@@ -81,7 +81,7 @@ def _ago(stamp, now):
 def add(word, now=None):
     word = " ".join(str(word or "").split()).strip(" \"'.")
     if not word or len(word) > MAX_WORD or len(word.split()) > 4:
-        return "Give me one personality word or a short phrase, dear: /kisilik Stoic"
+        return "Give me one personality word or a short phrase: /kisilik Stoic"
     with style._lock:
         data = style.load()
         if _find(data, word):

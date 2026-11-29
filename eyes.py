@@ -1,5 +1,6 @@
 """Umay's eyes: "Umay, eyes on" turns the laptop camera on and the hands move the mouse (an open hand moves the
-cursor like a trackpad, a fist holds the left button, a drag over both monitors; two hands zoom, show every
+cursor like a joystick: outside a circle in the middle of the picture it pushes the cursor that way; a fist
+holds the left button, a drag over both monitors; two hands zoom, show every
 window, stretch one: hand_gesture.py); "eyes off" turns it off. hands_worker.py does
 it in hands_env (setup_voice_env.py --hands); this module starts and stops it and says how it went beside the
 HUD's orb.
@@ -32,7 +33,8 @@ OFF_WORDS = ("off", "close", "closed", "kapa", "kapat", "kapalı")
 # "eyes on", "eyes are on", "eyes, off", "gözler açık", "gözlerini kapat"
 PHRASE = re.compile(r"\b(?:eyes?|göz\w*)\b[\s,.:!-]*(?:(?:are|is)\s+)?(\w+)", re.IGNORECASE)
 TEXTS = {
-    "on": "Eyes on: move an open hand like a trackpad, a fist grabs and drags, thumb on index clicks (twice: a "
+    "on": "Eyes on: an open hand outside the middle circle pushes the cursor that way (further out: faster; back "
+          "in the circle: it stops), a fist grabs and drags, thumb on index clicks (twice: a "
           "double click). Throw a grabbed window to send it to the other monitor (up: maximize, down: minimize). "
           "Click a window, then push it aside with your hand side-on to close it. Two open hands zoom, two side-on "
           "hands pushed outwards show every window, two fists stretch a window. Say \"eyes off\" or show ✌ for a "

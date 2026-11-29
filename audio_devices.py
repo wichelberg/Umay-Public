@@ -103,6 +103,26 @@ def listing(sd=None):
     return out
 
 
+WASAPI = "Windows WASAPI"
+
+
+def lasting(part, kind, sd=None):
+    """(number, extra_settings) for the device whose name holds `part`, for a stream that must reach THAT device
+    even after others were plugged in or out since Umay started (a call's cable, calls.py): WASAPI first, opened with
+    auto_convert (shared mode then converts the sample rate, as MME does). PortAudio keeps a WASAPI device by its
+    Windows endpoint; an MME one by a waveOut number that shifts when a device comes or goes, so a stale MME number
+    plays on another device (2026-11-28: Umay's voice went to the headphones, a contact heard nothing). MME if there
+    is no WASAPI one. RuntimeError if there is none."""
+    sd = _sd(sd)
+    apis = [a["name"] for a in sd.query_hostapis()]
+    found = [(apis[d["hostapi"]] != WASAPI, i) for i, d in enumerate(sd.query_devices())
+             if d[_channels(kind)] > 0 and part.lower() in d["name"].lower()]
+    if not found:
+        raise RuntimeError(f"no {kind} device called {part!r}")
+    not_wasapi, number = min(found)
+    return number, (None if not_wasapi else sd.WasapiSettings(auto_convert=True))
+
+
 def index(name, kind, sd=None):
     """The device number to open `name` on (its whole name, or MME's cut one): MME first, then DirectSound,
     which convert the sample rate, then any other by its exact name. None when it isn't there."""

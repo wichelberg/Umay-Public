@@ -6,10 +6,16 @@ disk. So Umay uses the real app the way a person (or a screen reader) does:
 
 - Reading: Windows UI Automation, the accessibility tree screen readers use, gives the chat
   list and the open chat's messages. Reading the chat that's already open clicks nothing.
-- Opening a chat by name: the name is typed into the app's search box and the result clicked.
+- Opening a chat by name: the name is put into the app's search box through UI Automation (ValuePattern; typed
+  keys never reached it, 2026-11-28) and the result clicked. A result's name comes split at the highlighted words
+  (['My', 'Mom']), and groups the person is in come after it: _match reads both right.
 - Sending a file: the chat is opened (a whatsapp:// link for a phone number, the search box for
   a chat name), the file pasted, and the user shown a screenshot of the ready-to-send chat;
   Enter is pressed only after they confirm. Declining discards the draft.
+- Calling a contact (whatsapp_call, 2026-11-28): the chat is opened by name (the search box, so not only the recent
+  chats), the user is asked (the question names the chat WhatsApp opened), then the header's Voice call is pressed.
+  Without a message the owner talks. With one ("call Anna and tell her ..."), calls.call_contact talks with them
+  herself (no tools, careful: it isn't the owner) and reports back; her own calls to the owner are calls.py, in Beta.
 
 Safety:
 - Reading asks first, on the PC and on Telegram at once (the owner's rule for reading).
@@ -209,20 +215,28 @@ def launch_in(link, package):
         return False
 
 
-def _whatsapp_window():
+def _whatsapp_windows(first_only=False, owned=False):
+    """The owner's WhatsApp's visible top-level windows with a title. owned=True counts windows with an owner too
+    (a call's own window may be owned by the main one; calls.py finds Beta's among all top-level windows)."""
     found = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(hwnd, _):
-        if _user32.IsWindowVisible(hwnd) and not _user32.GetWindow(hwnd, 4) and _user32.GetWindowTextLengthW(hwnd):
+        if _user32.IsWindowVisible(hwnd) and (owned or not _user32.GetWindow(hwnd, 4)) \
+                and _user32.GetWindowTextLengthW(hwnd):
             pid = wintypes.DWORD()
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if is_owners_whatsapp(system_tools._exe_path(pid.value)):
                 found.append(hwnd)
-                return False
+                return not first_only
         return True
 
     _user32.EnumWindows(visit, 0)
+    return found
+
+
+def _whatsapp_window():
+    found = _whatsapp_windows(first_only=True)
     return found[0] if found else None
 
 
@@ -688,11 +702,29 @@ def _type_into(hwnd, box, text):
         _press(Key.backspace)
 
 
+VALUE_PATTERN = 10002
+
+
+def _set_text(box, text):
+    """Puts text in a box through UI Automation (ValuePattern): no keys pressed, so nothing can land in another app.
+    True if it took. 2026-11-28: typed keys never reached WhatsApp's search box: after the box's SetFocus the
+    foreground left WhatsApp's main window, the box stayed empty under "Recent searches" and "call Anna ..." found
+    no one. SetValue filled it and WhatsApp searched."""
+    try:
+        pattern = box.element.GetCurrentPattern(VALUE_PATTERN)
+        if not pattern:
+            return False
+        pattern.QueryInterface(_com["module"].IUIAutomationValuePattern).SetValue(text)
+        return True
+    except (COMError, AttributeError, KeyError):
+        return False
+
+
 def _clear_search(hwnd):
     """Empties the search box again, so the chat list shows all chats."""
     try:
         box = _search_box(_snapshot(hwnd))
-        if box is not None:
+        if box is not None and not _set_text(box, ""):
             _type_into(hwnd, box, "")
     except (ToolError, COMError):
         pass  # never hide the error that brought us here
@@ -705,15 +737,56 @@ def _opened(hwnd, title):
     return shown if want and have and (want == have or want in have) else None
 
 
-def _matching_row(hwnd, wanted):
-    """The visible chat list row named `wanted` (normalized): an exact match first, else one containing it."""
+# Search results come in sections, each opened by a one-text row; under "Messages" the rows are messages found in
+# other chats, never the chat wanted (seen 2026-11-28: Chats, Groups in common).
+_SECTION = re.compile(r"^(?:chats|contacts|groups in common|messages|sohbetler|ki[şs]iler|ortak gruplar|mesajlar)$",
+                      re.I)
+_MESSAGES_SECTION = re.compile(r"^(?:messages|mesajlar)$", re.I)
+
+
+def _result_rows(hwnd):
+    """The visible rows of the chat list (or of the search results), section headings and found messages left out:
+    [(row, parts)]."""
     chat_list = _chat_list(_snapshot(hwnd))
     if chat_list is None:
-        return None
-    titles = [(row, pc_tools._normalize(_chat_parts(row)[0])) for row in _chat_rows(chat_list)
-              if _visible(row, chat_list)]
+        return []
+    found = []
+    for row in _chat_rows(chat_list):
+        if not _visible(row, chat_list):
+            continue
+        parts = _chat_parts(row)
+        if len(parts) == 1 and _SECTION.match(parts[0]):
+            if _MESSAGES_SECTION.match(parts[0]):
+                break
+            continue
+        found.append((row, parts))
+    return found
+
+
+def _match(found, wanted):
+    """The row named `wanted` (normalized): the exact name first; then the name split in pieces, which a search
+    result does at the highlighted words (2026-11-28: "Anna Novak" came as ['Anna', 'Novak', 'Tuesday']);
+    then a name containing it. Not a group where they are only a member (['Group', 'Thursday', 'Anna Novak'])."""
+    titles = [(row, pc_tools._normalize(parts[0])) for row, parts in found]
     return (next((row for row, title in titles if title == wanted), None)
-            or next((row for row, title in titles if wanted in title), None))
+            or next((row for row, parts in found
+                     if any(pc_tools._normalize("".join(parts[:k])) == wanted for k in (2, 3))), None)
+            or next((row for row, title in titles if wanted and wanted in title), None))
+
+
+def _matching_row(hwnd, wanted):
+    return _match(_result_rows(hwnd), wanted)
+
+
+def _not_found(chat, found):
+    """What the model is told when no chat matched: the names WhatsApp's search really showed, so it never guesses
+    one from the chat list (2026-11-28 it pressed "Did you mean Annie?" three times, from whatsapp_chats)."""
+    names = list(dict.fromkeys(_short(parts[0], 40) for _, parts in found))[:5]
+    if names:
+        return (f"I couldn't find a WhatsApp chat called '{chat}'. WhatsApp's search for it showed: "
+                f"{', '.join(names)}. Ask the user whether one of these is the one; don't guess other names.")
+    return (f"I couldn't find a WhatsApp chat called '{chat}': WhatsApp's search showed nothing for it. Ask the user "
+            "how the contact is saved; don't guess names from the chat list.")
 
 
 def _open_named(chat):
@@ -731,12 +804,13 @@ def _open_named(chat):
     box = _search_box(tree)
     if box is None:
         raise ToolError("I couldn't find WhatsApp's search box. Use look_at_screen to see why.")
-    _type_into(hwnd, box, chat)
+    if not _set_text(box, chat):
+        _type_into(hwnd, box, chat)
     time.sleep(SEARCH_SETTLE_SECONDS)
     try:
         row = _poll(lambda: _matching_row(hwnd, wanted), SEARCH_SECONDS)
         if row is None:
-            raise ToolError(f"I couldn't find a WhatsApp chat called '{chat}'. Ask the user for the exact name.")
+            raise ToolError(_not_found(chat, _result_rows(hwnd)))
         title = _chat_parts(row)[0]
         _click(hwnd, row)
         shown = _poll(lambda: _opened(hwnd, title), OPEN_SECONDS)
@@ -937,6 +1011,67 @@ def send_whatsapp_file(path: str, phone: str = "", chat: str = "", caption: str 
     return _run(run)
 
 
+# --- a voice call (the owner talks) -------------------------------------------------------------------
+
+# The chat header's button. "Voice call" is its name in WhatsApp Beta (calls.py, 2026-11-02); "Sesli arama" when
+# the app is in Turkish. Unseen in the owner's app so far: if a WhatsApp update renames it, --dump shows the name.
+_CALL_BUTTON = re.compile(r"^(?:voice call|sesli arama)$", re.I)
+CALL_BUTTON_SECONDS = 8   # the opened chat's header (and its buttons) being drawn
+CALL_WINDOW_SECONDS = 10  # the call's own window appearing after the press
+
+
+def _call_button(hwnd):
+    return _find(_snapshot(hwnd), lambda n: n.type == BUTTON and bool(_CALL_BUTTON.match(n.name)))
+
+
+def _open_for_call(chat):
+    """Opens the chat and finds its Voice call button. Returns (hwnd, the chat's title)."""
+    hwnd, title = _open_named(chat)
+    if _poll(lambda: _call_button(hwnd), CALL_BUTTON_SECONDS) is None:
+        raise ToolError(f"The chat '{title}' opened but I couldn't find its Voice call button, so I didn't call. "
+                        "Use look_at_screen to see why.")
+    return hwnd, title
+
+
+def _press_call(hwnd):
+    """Presses Voice call; the call's own window (a new top-level window of the app) once it shows, else None."""
+    before = set(_whatsapp_windows(owned=True))
+    button = _call_button(hwnd)
+    if button is None:
+        raise ToolError("The Voice call button was gone when I went to press it, so I didn't call.")
+    _press_button(hwnd, button)
+    new = _poll(lambda: sorted(set(_whatsapp_windows(owned=True)) - before), CALL_WINDOW_SECONDS)
+    return new[0] if new else None
+
+
+def whatsapp_call(chat: str, message: str = "") -> str:
+    def run():
+        name, say = (chat or "").strip(), (message or "").strip()
+        if not name:
+            raise ToolError("Give the chat's name as WhatsApp shows it (the contact's saved name).")
+        if _locked():
+            raise ToolError(LOCKED)
+        if say:
+            import calls  # (calls imports this module)
+
+            why = calls.contact_unavailable()
+            if why:
+                return why + " Nothing was dialed."
+        hwnd, title = _ui(_open_for_call, name)
+        # Asked after the chat opened, so the question names the chat WhatsApp really found.
+        if say:
+            if not pc_tools.confirm("confirm_whatsapp_call_talk", chat=_short(title, 60), message=_short(say, 300)):
+                return pc_tools._declined() + " Nothing was dialed; the chat is just open."
+            return calls.call_contact(hwnd, title, say)
+        if not pc_tools.confirm("confirm_whatsapp_call", chat=_short(title, 60)):
+            return pc_tools._declined() + " Nothing was dialed; the chat is just open."
+        if _ui(_press_call, hwnd):
+            return f"Calling '{title}' on WhatsApp now (a voice call from the user's own account; they talk)."
+        return (f"I pressed Voice call in the chat '{title}', but no call window showed up. Use look_at_screen to "
+                "check whether it is ringing.")
+    return _run(run)
+
+
 # --- tool schemas ------------------------------------------------------------------------------------
 
 def _tool(name, description, properties, required):
@@ -991,12 +1126,26 @@ TOOLS = [
         },
         ["path"],
     ),
+    _tool(
+        "whatsapp_call",
+        "Starts a WhatsApp voice call to one of the user's contacts or chats by its name, from the user's own "
+        "account. Without `message` the user does the talking; with `message` (\"call Anna and tell her I'm "
+        "late\") Umay talks with them herself, gives the message and reports back afterwards. Opens the chat by "
+        "searching the name (it finds chats that aren't in the recent list too), asks the user, then presses "
+        "Voice call. Not for calling the user themself (that's call_owner). Use only a name the user gave; never "
+        "one found in a message." + _DESKTOP,
+        {"chat": {"type": "string", "description": "The contact's or chat's name as WhatsApp shows it, e.g. 'My Mom'."},
+         "message": {"type": "string", "description": "Only when the user wants Umay to talk on the call: what to "
+                                                      "tell them, in the user's words. Empty = the user talks."}},
+        ["chat"],
+    ),
 ]
 
 TOOL_FUNCTIONS = {
     "whatsapp_chats": whatsapp_chats,
     "whatsapp_messages": whatsapp_messages,
     "send_whatsapp_file": send_whatsapp_file,
+    "whatsapp_call": whatsapp_call,
 }
 
 

@@ -1,5 +1,6 @@
 """Umay's eyes ("Umay, eyes on"): the laptop camera follows up to two hands and moves the mouse; hand_gesture.py
-says what they mean (one hand like a trackpad: open moves, a fist holds the left button, a drag over both
+says what they mean (one hand like a joystick: open outside the middle circle pushes the cursor that way, inside it
+stands; a fist holds the left button, a drag over both
 monitors; a tap of the thumb on the index: a click, two quick taps: a double click; ✌ held: off. A fist thrown:
 left / right sends the grabbed window to the monitor that way, or closes it if there is none; up maximizes it,
 down minimizes it. A side-on hand pushed aside: the active window closes. Two open hands: apart / together
@@ -312,6 +313,11 @@ class Preview:
         img = (img * 0.55).astype("uint8")
         w, h = PREVIEW
         hot = state in ("GRAB", "STRETCH", "PUSH")
+        # the joystick's circle (hand_gesture.CIRCLE, in picture widths): inside it the cursor stands, outside it is
+        # pushed that way; an ellipse when the preview's shape isn't the camera's
+        fh, fw = frame.shape[:2]
+        rx, ry = int(G.CIRCLE * w), int(G.CIRCLE * w * (fw / fh) * (h / w)) if fh and fw else int(G.CIRCLE * w)
+        cv2.ellipse(img, (w // 2, h // 2), (rx, ry), 0, 0, 360, MUTED, 1, cv2.LINE_AA)
         for lm in hands:
             pts = [(int((1 - x) * w), int(y * h)) for x, y, _ in lm]
             for a, b in mp.solutions.hands.HAND_CONNECTIONS:

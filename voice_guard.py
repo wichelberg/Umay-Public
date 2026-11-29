@@ -217,15 +217,26 @@ class _Nvml:
     """The first NVIDIA card through NVML (nvml.dll, which the driver puts in System32), in this process: a reading costs
     ~1 ms, where nvidia-smi starts a process (~50-100 ms of CPU). That makes a reading every second cheap (the owner,
     2026-11-22: the always-on model goes the moment a game starts and comes back the moment it ends). Any failure:
-    None, and _read_gpu falls back to nvidia-smi."""
+    None, and _read_gpu falls back to nvidia-smi.
+
+    A reading that fails drops the handle, and NVML opens again REOPEN_SECONDS later. After a driver reset (TDR,
+    2026-11-25 23:47, in Once Human) the old handle pointed at nothing: every reading was an access violation, once a
+    second, until Umay restarted, and the guard no longer saw a game start. A card that never opened is not tried
+    again (no NVIDIA card, no driver)."""
+
+    REOPEN_SECONDS = 30
 
     def __init__(self):
-        self._dll, self._handle, self._tried = None, None, False
+        self._dll, self._handle, self._tried, self._lost_at = None, None, False, None
         self._lock = threading.Lock()
 
     def _open(self):
-        if self._tried:
-            return self._handle is not None
+        if self._handle is not None:
+            return True
+        if self._tried and (self._lost_at is None or time.monotonic() - self._lost_at < self.REOPEN_SECONDS):
+            return False
+        if self._lost_at is not None:
+            self._lost_at = time.monotonic()   # a failed reopen waits another REOPEN_SECONDS, not one second
         self._tried = True
         try:
             import ctypes
@@ -235,10 +246,17 @@ class _Nvml:
             handle = ctypes.c_void_p()
             if dll.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
                 return False
-            self._dll, self._handle = dll, handle
+            self._dll, self._handle, self._lost_at = dll, handle, None
             return True
         except (OSError, AttributeError):
             return False
+
+    def _drop(self):
+        try:
+            self._dll.nvmlShutdown()
+        except (OSError, AttributeError):
+            pass
+        self._handle, self._lost_at = None, time.monotonic()
 
     def ready(self):
         with self._lock:
@@ -261,9 +279,14 @@ class _Nvml:
             # v1's "used" counts ~260 MB the driver reserves (measured 2026-11-22: 480 MB against nvidia-smi's 220), which
             # moved the 95% line; v2 matches nvidia-smi
             mem.version = ctypes.sizeof(Memory2) | (2 << 24)
-            if (self._dll.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util))
-                    or self._dll.nvmlDeviceGetMemoryInfo_v2(self._handle, ctypes.byref(mem))
-                    or self._dll.nvmlDeviceGetTemperature(self._handle, 0, ctypes.byref(temp))):   # 0: the GPU's sensor
+            try:
+                failed = (self._dll.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util))
+                          or self._dll.nvmlDeviceGetMemoryInfo_v2(self._handle, ctypes.byref(mem))
+                          or self._dll.nvmlDeviceGetTemperature(self._handle, 0, ctypes.byref(temp)))  # 0: the GPU's sensor
+            except OSError:   # the access violation after a driver reset
+                failed = True
+            if failed:
+                self._drop()
                 return None
             return Reading(float(util.gpu), mem.used / 2 ** 20, mem.total / 2 ** 20, float(temp.value))
 

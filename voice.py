@@ -60,7 +60,7 @@ TRANSCRIBE_INSTRUCTIONS = (
 # Added to a spoken message before it goes to the chat model, since the reply will be read aloud.
 SPOKEN_HINT = (
     "\n\n[This message was spoken; your reply will be read aloud. One short sentence, two at most, like "
-    "Jarvis (\"dear\", never \"sir\"): no lists, tables, markdown or emoji.]"
+    "Jarvis (never \"sir\"): no lists, tables, markdown or emoji.]"
 )
 
 _audio_dir = Path(tempfile.gettempdir()) / "hannah_voice"
@@ -778,16 +778,10 @@ def set_output(device=None):
 
 
 def _output_index(name):
-    """The output device whose name holds `name`, MME first (it converts the sample rate; WASAPI won't)."""
-    import sounddevice
-
-    devices = sounddevice.query_devices()
-    apis = [a["name"] for a in sounddevice.query_hostapis()]
-    found = [(apis[d["hostapi"]] != "MME", i) for i, d in enumerate(devices)
-             if d["max_output_channels"] > 0 and name.lower() in d["name"].lower()]
-    if not found:
-        raise RuntimeError(f"no output device called {name!r}")
-    return min(found)[1]
+    """The output device whose name holds `name` (a call's cable): (number, extra_settings), WASAPI with
+    auto_convert first, so a device plugged in or out since Umay started can't move her voice elsewhere
+    (audio_devices.lasting; until 2026-11-28 MME, whose stale number played on the headphones during a call)."""
+    return audio_devices.lasting(name, audio_devices.OUTPUT)
 # With a game using the GPU the local voice runs ~7x slower (measured with a game open:
 # ~100 s for a 5 s sentence), so then nothing is said and the reply stays as text: right away when
 # the GPU is already busy, or for SLOW_MINUTES once a sentence took SLOW_FACTOR times its own length.
@@ -990,7 +984,7 @@ def _play_in_order(ready, turn):
 
                 data, rate = sf.read(str(path), dtype="float32")
                 try:
-                    sounddevice.play(data, rate, device=device)
+                    sounddevice.play(data, rate, device=device, extra_settings=_playing_extra["settings"])
                 except Exception as e:  # a thread's error goes nowhere: say it in speech.log
                     _log_line(f"playing on {name} failed: {e!r}")
                     raise
@@ -1004,12 +998,18 @@ def _play_in_order(ready, turn):
         _log_speech(started, plays)
 
 
+_playing_extra = {"settings": None}  # the stream settings _playing_on's device needs (WASAPI: auto_convert)
+
+
 def _playing_on():
     """(device number, name) her voice plays on through sounddevice: a call's cable (calls.py) first, then the
     speakers or headphones the owner chose (audio_devices, the Ctrl+F3 panel); (None, None) is Windows' default,
     through winsound."""
     if _output["device"]:
-        return _output_index(_output["device"]), _output["device"]
+        number, extra = _output_index(_output["device"])
+        _playing_extra["settings"] = extra
+        return number, _output["device"]
+    _playing_extra["settings"] = None
     try:
         return audio_devices.output_device()
     except Exception as e:  # no sounddevice, a broken device list: the default speakers

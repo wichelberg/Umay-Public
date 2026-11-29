@@ -241,7 +241,7 @@ def open_window(via="other"):
         coding_server.warm(prime=coding_agent.prime, done=publish)
     publish()
     waiting = " The last task is waiting for your tick or cross." if journal().exists() and not _s["busy"] else ""
-    return "Coding mode is open, dear. Press the voice button when you want me to listen there." + waiting
+    return "Coding mode is open. Press the voice button when you want me to listen there." + waiting
 
 
 def toggle_window():
@@ -466,8 +466,8 @@ def _tell_by_voice(summary):
     if not _s["via_voice"] or not _s["voice_on"]:
         return
     changed = journal().changes() if journal().exists() else []
-    _say(f"Done, dear: {len(changed)} file{'s' if len(changed) != 1 else ''} changed. Tick or cross in the window."
-         if changed else (summary or "Done, dear, but I changed nothing."))   # a question: the answer itself
+    _say(f"Done: {len(changed)} file{'s' if len(changed) != 1 else ''} changed. Tick or cross in the window."
+         if changed else (summary or "Done, but I changed nothing."))   # a question: the answer itself
 
 
 def _say(text):
@@ -571,7 +571,7 @@ def ask_owner(question, hold=None):
     _log(f"Question for you: {question}")
     publish()
     if _s["via_voice"] and _s["voice_on"]:
-        _say(f"A question, dear: {question}")
+        _say(f"A question: {question}")
     if hold is not None:
         hold.off()
     deadline = time.monotonic() + ask_minutes() * 60
@@ -710,7 +710,7 @@ def voice_turn(chat, text):
         plain = re.sub(r"[^\w\s']", "", task.lower()).strip()
         if voice.looped(task) or plain in ("thank you", "thanks for watching", "you", ""):
             return ""
-        return "Thank you, dear, I passed it on." if answer(task, "voice") else ""
+        return "Thank you, I passed it on." if answer(task, "voice") else ""
     if looks_like_noise(task):
         return ""
     problem = submit(task, voice=True)
@@ -718,4 +718,4 @@ def voice_turn(chat, text):
         _s["notice"] = problem
         publish()
         return problem
-    return "On it, dear."
+    return "On it."

@@ -761,6 +761,17 @@ def _upload(tab, ref, path):
 
 VIDEO_ACTIONS = ("state", "play", "pause", "loop", "loop_on", "loop_off", "volume", "mute", "unmute", "fullscreen")
 PLAY_WAIT_SECONDS = 0.7   # YouTube's player answers play / pause a moment after the call
+PLAY_CHECKS = 3           # reads of its state (PLAY_WAIT_SECONDS apart) before a play / pause counts as NOT done
+
+
+def video_paused():
+    """True / False: the browser's video (the tab in front, else one playing sound) is paused / playing; None when
+    there is no video or the extension isn't there. Never raises (the picking loop asks it before a media key)."""
+    try:
+        _, state = _video_tab(None, "state", None, None)
+        return bool(state.get("paused"))
+    except Exception:  # no link, no video, a closed tab: nothing to say
+        return None
 
 
 def _page_state(tab_id):
@@ -797,9 +808,14 @@ def _play_pause(action, tab_id):
     """Plays or pauses the browser's video itself and reads the page back: media_key goes to whichever app Windows
     counts as the current player, and with Spotify open that was Spotify (2026-11-17)."""
     tab, _ = _video_tab(tab_id, action, None, None)
-    time.sleep(PLAY_WAIT_SECONDS)
-    state = _call("video", tab=tab["id"], action="state", on=None, volume=None)
     want_paused = action == "pause"
+    # read back a few times (2026-11-28: going fullscreen, the video answered "paused" right after a play that worked;
+    # the "NOT done" made the picker try media_key, whose toggle paused it again)
+    for _ in range(PLAY_CHECKS):
+        time.sleep(PLAY_WAIT_SECONDS)
+        state = _call("video", tab=tab["id"], action="state", on=None, volume=None)
+        if state.get("paused") == want_paused:
+            break
     line = f"{_video_line(state)} (tab [{tab['id']}] {_short(tab['title'], 80)})"
     if state.get("paused") == want_paused:
         return ("Paused. " if want_paused else "Playing. ") + line

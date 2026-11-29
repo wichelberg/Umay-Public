@@ -84,6 +84,91 @@ def asks_again(text):
     return not text.startswith(task_plan.STEP_START) and bool(AGAIN.search(text))
 
 
+# A question of fact gets a web search even when d3 says none (the owner, 2026-11-28: "where is Timbuktu?" was
+# answered "Niger" from the model's head, it is in Mali; "I'd rather wait a little than learn something
+# wrong"). d3 sends news and people to search but "general knowledge" straight to the model (22 searched / 90 not, to
+# 2026-11-28). Not: questions about the owner, Umay or the PC, the time, chat, opinions, follow-ups to what was shown.
+FACT_ASKED = re.compile(
+    r"^\W*(?:(?:hey\s+)?umay\W+)?(?:who|what|when|where|which|whose|why|how\s+(?:many|much|long|far|old|big|tall|"
+    r"high|deep|fast|often|large))\b|"
+    r"^\W*(?:(?:hey\s+)?umay\W+)?(?:is|are|was|were|does|did|do|has|have|had)\b[^?]{3,}\?|"
+    r"\b(?:kim|kimin|nerede|nereye|nereden|ne\s+zaman|hangi|kaç|neden|niye|niçin)\b|"
+    r"\b(?:doğru|gerçek)\s+m[ıiuü]\b", re.IGNORECASE)
+FACT_NOT = re.compile(
+    r"\b(?:i|me|my|mine|myself|we|us|our|you|your|yours|yourself|ben|beni|bana|benim|biz|bizim|sen|seni|sana|senin|"
+    r"kendin)\b|"
+    r"\b(?:time|clock|date|today|tonight|tomorrow|yesterday|screen|window|tab|tabs|file|files|folder|desktop|pc|computer|"
+    r"app|apps|spotify|youtube|video|music|song|playlist|mail|mails|e-?mail|inbox|reminder|alarm|calendar|plan|volume|"
+    r"battery|wi-?fi|vs\s*code|opera|chrome|discord|steam|saat|ekran|dosya|klasör|uygulama|şarkı|hatırlat\w*|takvim|"
+    r"bugün|yarın)\b|"
+    r"\b(?:what|how)\s+about\b|\bwhat\s+else\b|\bwhich\s+one\b|\bwhat\s+do\s+you\s+(?:think|mean)\b",
+    re.IGNORECASE)
+# "What is this?", "When is that meeting?", "Why just overwrite it?": about what is on the screen or was just said
+FACT_POINTING = re.compile(
+    r"^\W*(?:(?:hey\s+)?umay\W+)?(?:what|who|when|where|which)(?:'s|\s+is|\s+was|\s+are|\s+were)?\s+"
+    r"(?:this|that|it|these|those)\b|^\W*what\s+it\s+is\b|^\W*why\b(?=.*\b(?:it|that|this|not)\b)|^\W*why\W*$",
+    re.IGNORECASE)
+FACT_MIN_WORDS = 3     # different words: "What? What? What?" is no question
+
+
+# Asking about someone the memory knows is the memory's to answer, not the web's (the owner, 2026-11-28: "Who is Ayşe
+# Nur Kaya?" went to a web search, d3 chose it at 0.83; Whisper's "Nur" matched nothing). The memory keeps names
+# as single words: two of them (first + last name), or nothing but memory names ("Who is Ayşe?"), count; "Ayşe
+# Arman" (one memory word with another name) doesn't. An explicit "search the web for it" still searches.
+NAME_WORDS = re.compile(r"\b(?:who's|whose|who|is|was|are|the|a|an|kimdir|kimin|kim|umay|hey|tell|me|about|do|you|know|"
+                        r"bu|şu|o|hakkında)\b|[^\w\s]", re.IGNORECASE)
+
+
+def memory_person_asked(text):
+    """The message names a person the memory knows (memory_cortex.private_in's people) by first and last name, or by
+    memory names alone; False when the memory isn't there."""
+    try:
+        import memory_cortex
+        found = memory_cortex.private_in(text)
+    except Exception:
+        return False
+    if len(found) >= 2:
+        return True
+    if not found:
+        return False
+    rest = [w for w in re.findall(r"\w+", NAME_WORDS.sub(" ", text))
+            if len(w) > 1 and w.lower() not in {f.lower() for f in found}]
+    return not rest
+
+
+def asks_fact(text):
+    """The owner's message is a question of fact about the world (FACT_ASKED, none of FACT_NOT / FACT_POINTING, no one
+    the memory knows: memory_person_asked): it gets a search, whatever d3 chose; never a plan step's prompt."""
+    if (text.startswith(task_plan.STEP_START) or len({w.lower() for w in re.findall(r"\w+", text)}) < FACT_MIN_WORDS
+            or not FACT_ASKED.search(text) or FACT_NOT.search(text) or FACT_POINTING.search(text)):
+        return False
+    return not memory_person_asked(text)
+
+
+# After an answer written with no tool (the owner's idea, 2026-11-28: a fact check for what the model says from its own
+# head): d3 says how likely the answer states facts about the world worth checking; at FACT_CHECK or more it is searched
+# and written again. Measured on 60 real tool-less answers: a town's county / Israel's prime minister / the capital of
+# France / "Iran can use long-range drones" 0.51-0.93, chat / thanks / feelings 0.00-0.13 (the family answers, 0.69-0.91,
+# are kept out by memory names, "What time is it?" 0.88 by FACT_NOT).
+ASK_FACTS = ("The state is a message the user sent to their desktop assistant and the assistant's answer, written from "
+             "its own knowledge with no search. Does the answer state specific facts about the world that could be "
+             "wrong and should be checked online: where a place is, who someone is, a date, a number, an event, a fact "
+             "about a product, a person, a country or science (yes)? Or is it chat, a feeling, an opinion, advice, a "
+             "thank-you, something about the user or the assistant itself, or only repeating the user's words (no)?")
+FACT_CHECK = 0.5
+
+
+def states_facts(said, answer):
+    """d3's yes (0-1) for "this tool-less answer states facts about the world worth checking"; None when it can't say."""
+    try:
+        got = npu.decide(f"Message: {said[:600]}\nAnswer: {answer[:800]}",
+                         {"facts": {"type": "noul", "instructions": ASK_FACTS}}).get("facts") or {}
+        p = got.get("noul")
+        return float(p) if isinstance(p, (int, float)) else None
+    except Exception:  # the NPU is down: no check, the answer stays
+        return None
+
+
 def asks_search(text):
     """The owner's own message asks for a web search in words (SEARCH_ASKED); never a plan step's prompt."""
     return (not text.startswith(task_plan.STEP_START) and bool(SEARCH_ASKED.search(text))
@@ -189,7 +274,9 @@ def choose(text, tools, done=(), before="", top=TOP):
     likely = (answer.get("probabilities") or {}).get(choice, answer.get("confidence"))
     if choice != NONE and not done and isinstance(likely, (int, float)) and likely < DOUBT:
         return None, likely, [n for n in criteria if n != NONE]
-    if choice == NONE and not done and SEARCH in names and asks_search(text):
+    if choice == SEARCH and not done and memory_person_asked(text) and not asks_search(text):
+        return None, likely, [n for n in criteria if n != NONE]     # someone the memory knows: the memory answers
+    if choice == NONE and not done and SEARCH in names and (asks_search(text) or asks_fact(text)):
         return SEARCH, None, [n for n in criteria if n != NONE]
     if choice == NONE and not done and SEARCH in names and ASKS.search(text):
         needed = (npu.decide(text, {"lookup": {"type": "noul", "instructions": ASK_LOOKUP}}).get("lookup") or {}).get("noul")

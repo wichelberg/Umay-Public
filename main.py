@@ -239,7 +239,8 @@ def main():
     # Umay on the phone (WhatsApp Beta, her own number): the same conversation, over a call.
     calls.configure(answer=lambda chat, text: ai_assistant.answer_message(chat, text, source="call"),
                     new_chat=ai_assistant.new_chat, notify=lambda text: pc_tools.fallback_notify(text),
-                    activity=hud.activity, log_dir=ai_assistant.CHAT_LOG_DIR)
+                    activity=hud.activity, log_dir=ai_assistant.CHAT_LOG_DIR,
+                    talk=ai_assistant.talk_without_tools)  # a call to a contact: no tools (whatsapp_call's message)
     calls.watch()
     eyes.configure(notify=lambda text: hud.say("👁 " + text, seconds=12), skip=lambda: [p for p in [hud.pid()] if p])
 

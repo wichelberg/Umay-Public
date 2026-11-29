@@ -315,8 +315,13 @@ def ask_json(prompt, schema, system="", max_tokens=1500, timeout=300):
     requests' errors / ValueError when it doesn't give one. With the big-model backend on, that model answers."""
     if _big():
         import local_llm
+        # research, PDF study and topic research think longer (UMAY_THINK_RESEARCH, e.g. xhigh:1024, 2026-11-26): no one
+        # waits on them; the budget goes on top of the answer's tokens
+        leveled = llama_server.level("research")
+        extra = {"think": leveled[1], "effort": leveled[0]} if leveled else {}
         with local_llm.working(background=True):
-            return llama_server.ask_json(prompt, schema, system=system, max_tokens=max_tokens, timeout=timeout)
+            return llama_server.ask_json(prompt, schema, system=system, timeout=timeout,
+                                         max_tokens=max_tokens + (leveled[1] if leveled else 0), **extra)
     ensure()
     with _lock:
         _state["inflight"] += 1

@@ -59,6 +59,9 @@ import paths
 EMBED_MODEL_DEFAULT = "qwen3-embedding:0.6b"
 CHECK_SECONDS = 5 * 60
 SETTLED_SECONDS = 15 * 60   # like conversation_memory: a log unchanged this long is a finished conversation
+# Logs never learned from: a call Umay made to one of the owner's contacts (calls.call_contact, 2026-11-28). Whoever
+# spoke there isn't the owner; their words would become facts about the owner.
+NOT_LEARNED = ("_contact_call.txt",)
 PER_CHECK = 3               # logs learnt per check, so the GPU isn't held for long
 INBOX_PER_CHECK = 10
 CONVO_CHARS = 8000          # of a long log, its start and end go to the model
@@ -936,6 +939,8 @@ class Learner:
         read = self.store.logs_read()
         new, again = [], []
         for p in self.folder.glob("*.txt"):
+            if p.name.endswith(NOT_LEARNED):
+                continue
             try:
                 st = p.stat()
             except OSError:
@@ -2006,8 +2011,8 @@ def date_answer(text, today=None):
         when = {0: "today", 1: "tomorrow", -1: "yesterday"}.get(n) or (f"in {n} days" if n > 0 else f"{-n} days ago")
         full = f"{day:%A}, {day.day} {day:%B %Y}"
         if re.search(r"\bhow\s+many\s+days\b", text, re.I) and abs(n) > 1:
-            return f"{abs(n)} days, dear. That is {full}."
-        return f"{full}, dear. That is {when}."
+            return f"{abs(n)} days. That is {full}."
+        return f"{full}. That is {when}."
     except Exception as e:  # the model answers instead
         _log(f"date answer failed: {type(e).__name__}: {e}")
         return None

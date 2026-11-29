@@ -69,7 +69,7 @@ GROUPS = [
     {"look_at_screen", "send_screenshot", "click", "scroll", "type_text", "press_keys", "move_mouse",
      "window_control", "read_screen_text"},
     {"media_key", "set_volume", "spotify", "control_video"},
-    {"whatsapp_chats", "whatsapp_messages", "send_whatsapp_file", "call_owner"},
+    {"whatsapp_chats", "whatsapp_messages", "send_whatsapp_file", "whatsapp_call", "call_owner"},
     {"gmail_list", "gmail_read", "gmail_reply", "gmail_send", "gmail_archive", "gmail_delete", "gmail_open",
      "gmail_mark_read"},
     {"find_applications", "launch_application", "list_open_apps", "window_control", "close_app", "list_processes",
@@ -107,6 +107,14 @@ Rules:
 - Sending, posting and deleting are their own last step, marked irreversible, and only if the owner asked for it.
 - A mail is one draft_mail step, with the address, subject and whole text in the step. Never the mouse, and never
   a step that sends: the owner presses Send. A name without an address is a question for ask_user.
+- Spotify goes through the spotify tool, never the window or the screen. add_to_playlist takes several songs in one
+  call (query: the real titles and artists taken from an earlier result, each "title artist", separated by ";";
+  never placeholders) and skips songs already in the playlist by itself, so no step reads the
+  playlist first. "Songs I'd like" / "songs you choose" into a playlist: ONE step, spotify add_from_taste with playlist
+  and count (it picks from the liked songs' artists by itself), then the answer.
+  playlists with a playlist name lists that playlist's songs. find PLAYS what it finds (one result); search lists up to
+  10 and plays nothing. Songs of a style or mood into a playlist ("add 5 lofi songs to my playlist X"): ONE step,
+  spotify add_from_search with query = the style, playlist and count (it searches and adds by itself), then the answer.
 - ask_user: only questions without which the task can't be done at all (at most 2). Leave it empty when a
   sensible default works; say the default in the step instead. Don't ask about a login in advance (the
   browser is usually signed in already): the step that opens the site checks the page, and if it shows a
@@ -275,6 +283,11 @@ def make(request, recent, tools, today):
     schema = with_tool_enum(SCHEMA, names) if local else SCHEMA
     plan = check(heavy_model.ask(prompt + (LOCAL_HINT if local else ""), "plan", schema=schema,
                                  system=PLANNER + catalog(first), cloud=not local and not mail), names)
+    if plan is None and local and heavy_model.replan_level():
+        # the owner's switch table (2026-11-26): quick first (low), more thinking only when that plan can't be used
+        # (UMAY_THINK_REPLAN, e.g. medium:1024: 84% of Haiku's tools against 78%), before Haiku or "no plan"
+        plan = check(heavy_model.ask(prompt + LOCAL_HINT, "plan", schema=schema, system=PLANNER + catalog(first),
+                                     cloud=False, job="replan"), names)
     if plan is None and local and not mail and heavy_model.setting() is not None:
         # the local planner gave none that can be used (it was off, slow or wrote no steps): Haiku writes it, as before
         cloud_names = {t["function"]["name"] for t in cloud_tools}
@@ -311,21 +324,26 @@ def plan_text(steps):
     return "\n".join(f"{i}) {s['do']}" for i, s in enumerate(steps, 1))
 
 
-def results_text(results):
-    return "\n".join(f"Step {i}: {r}" for i, r in enumerate(results, 1)) or "(nothing yet)"
+def results_text(results, outputs=()):
+    """The earlier steps' answers; with `outputs` (what each step's tools answered) under each, for the next step."""
+    outputs = list(outputs) + [""] * (len(results) - len(outputs))
+    return "\n".join(f"Step {i}: {r}" + (f"\n  (its tools answered: {o})" if o else "")
+                     for i, (r, o) in enumerate(zip(results, outputs), 1)) or "(nothing yet)"
 
 
 STEP_START = "You are doing one step of a plan"   # how a step's prompt begins (tool_pick tells it from the owner's words)
 
 
-def step_prompt(request, steps, index, results):
-    """What the 4b sees for step `index` (0-based)."""
+def step_prompt(request, steps, index, results, outputs=()):
+    """What the 4b sees for step `index` (0-based). `outputs`: what the earlier steps' tools answered (2026-11-29:
+    step 1 searched Spotify and answered "I found 10 songs"; step 2 had to add some of them, saw only that sentence
+    and wrote "lofi chill 1 artist 1; ..." into the query)."""
     step = steps[index]
     last = index == len(steps) - 1
     return (f"{STEP_START} for the user's request.\n"
             f"Request: {request}\n"
             f"Plan:\n{plan_text(steps)}\n"
-            f"Done so far:\n{results_text(results)}\n\n"
+            f"Done so far:\n{results_text(results, outputs)}\n\n"
             f"Now do step {index + 1} of {len(steps)}: {step['do']}\n"
             + (f"It worked if: {step['check']}\n" if step["check"] else "")
             + "Use the tools for this step only; don't do later steps. Something is done only when a tool did it. "

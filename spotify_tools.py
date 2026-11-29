@@ -37,7 +37,13 @@ KEYEVENTF_KEYUP = 0x2
 
 LOCAL_ACTIONS = ("status", "play", "pause", "toggle", "next", "previous", "shuffle", "repeat", "seek", "volume",
                  "open")
-WEB_ACTIONS = ("find", "queue", "like", "add_to_playlist", "playlists", "devices", "login")  # spotify_web (23b)
+# "search" lists and plays nothing (2026-11-29: until then it was find's alias, and a plan that searched for lofi songs to
+# choose from played the first one and got only it back, twice)
+# "add_from_search" (2026-11-29): "add 5 lofi songs to my playlist" in ONE call. Through a plan it broke a new way each
+# try (a step copying names it never saw, examples copied, a second free-text search finding other songs): now it
+# searches and adds the real hits by their URIs, nothing copied in between.
+WEB_ACTIONS = ("find", "search", "queue", "like", "add_to_playlist", "add_from_search", "add_from_taste", "playlists",
+               "taste", "devices", "login")  # spotify_web (23b); add_from_taste: the same in one call for "songs I'd like"
 ACTIONS = LOCAL_ACTIONS + WEB_ACTIONS
 # What the small model may say instead (it said "pause" for "play_pause" in media_key, 2026-11-02).
 ACTION_ALIASES = {
@@ -47,9 +53,9 @@ ACTION_ALIASES = {
     "previous_track": "previous", "previous_song": "previous", "restart": "previous", "rewind": "seek",
     "forward": "seek", "fast_forward": "seek", "jump": "seek", "launch": "open", "start": "open",
     "mute": "volume", "unmute": "volume",
-    "search": "find", "play_search": "find", "find_and_play": "find", "play_song": "find",
+    "list_songs": "search", "lookup": "search", "play_search": "find", "find_and_play": "find", "play_song": "find",
     "play_playlist": "find", "add_to_queue": "queue", "enqueue": "queue", "save": "like", "heart": "like",
-    "add": "add_to_playlist", "my_playlists": "playlists", "list_playlists": "playlists", "connect": "login",
+    "add": "add_to_playlist", "my_taste": "taste", "liked_songs": "taste", "favorites": "taste", "my_playlists": "playlists", "list_playlists": "playlists", "connect": "login",
 }
 
 
@@ -310,7 +316,7 @@ def spotify(action="status", **kwargs):
 
 
 def _spotify(action="status", on=None, mode=None, seconds=None, to=None, level=None, change=None, mute=None,
-             query=None, kind=None, playlist=None, device=None):
+             query=None, kind=None, playlist=None, device=None, count=None):
     action = (action or "status").strip().lower().replace(" ", "_").replace("-", "_")
     raw = action
     action = ACTION_ALIASES.get(action, action)
@@ -321,7 +327,7 @@ def _spotify(action="status", on=None, mode=None, seconds=None, to=None, level=N
         import spotify_web
         if action == "find" and not query and playlist:
             query, kind = playlist, kind or "mine"
-        return spotify_web.run(action, query=query, kind=kind, playlist=playlist, device=device)
+        return spotify_web.run(action, query=query, kind=kind, playlist=playlist, device=device, count=count)
     if raw == "mute" and mute is None:
         mute = True
     if raw == "unmute" and mute is None:
@@ -534,20 +540,20 @@ def spoken(answer):
     m = re.match(r"^Playing (?P<what>.+?) on [^.]+\. Now playing: (?P<now>.+?)\.$", answer or "")
     if m:
         what, now = m.group("what"), m.group("now")
-        return f"Playing {what}, dear." if now in what else f"Playing {what}, dear. Now: {now}."
+        return f"Playing {what}." if now in what else f"Playing {what}. Now: {now}."
     m = re.match(r"^Playing (?P<what>.+?) on [^.]+\.", answer or "")
     if m:
-        return f"I've asked Spotify to play {m.group('what')}, dear, but couldn't confirm it started."
+        return f"I've asked Spotify to play {m.group('what')}, but couldn't confirm it started."
     m = re.match(r"^Spotify's volume is (?P<n>\d+)%", answer or "")
     if m:
-        return f"Spotify is at {m.group('n')}% now, dear."
+        return f"Spotify is at {m.group('n')}% now."
     m = re.match(r"^(?:Opened Spotify and started it\. |Already (?:playing|paused)\. |Spotify is already open\. )?"
                  r"Spotify (?P<state>is playing|is paused on|is stopped on) (?P<what>\"[^\"]*\"(?: by [^(,.]+)?)",
                  answer or "")
     if m:
         what = m.group("what").strip()
-        return f"Playing {what}, dear." if m.group("state") == "is playing" else \
-            f"Spotify {m.group('state')} {what}, dear."
+        return f"Playing {what}." if m.group("state") == "is playing" else \
+            f"Spotify {m.group('state')} {what}."
     return answer
 
 
@@ -568,10 +574,15 @@ TOOLS = [
         "Controls the Spotify app on the PC and says what it is playing; checks the result. Use it whenever "
         "the user mentions Spotify, or asks what song is playing. To play something by name or mood (e.g. "
         "'relaxing coding music' -> action find, query 'relaxing coding', kind playlist): find with query and "
-        "kind (track, artist, album, playlist, mine = their own playlists, liked = their liked songs). Other "
-        "actions: status, play, pause, toggle, next, previous, shuffle, repeat, seek, volume (Spotify's own; the "
-        "PC's is set_volume), open, queue (add a song after this one), like, add_to_playlist, playlists, "
-        "devices, login (first time). Playing opens Spotify if it is closed. device = where to play (e.g. phone).",
+        "kind (track, artist, album, playlist, mine = their own playlists, liked = their liked songs); find PLAYS "
+        "what it finds. search: lists up to 10 matches for query and kind and plays nothing (to choose songs, e.g. "
+        "for add_to_playlist). To add songs of a style or mood to a playlist ('add 5 lofi songs to my playlist X'): "
+        "ONE call of add_from_search with query = the style, playlist and count; it searches and adds the songs "
+        "itself. Songs the user would like / songs you choose for them ('add songs you think I'd like to X'): ONE "
+        "call of add_from_taste with playlist and count (it picks from their liked songs' artists itself). Other actions: status, play, pause, toggle, next, previous, shuffle, repeat, seek, volume (Spotify's own; the "
+        "PC's is set_volume), open, queue (add a song after this one), like, add_to_playlist (several songs at once: query = the real "
+        "titles and artists, each 'title artist', separated by ';'; a song already in the playlist is skipped), playlists (with playlist: the songs in that one), taste (the user's liked songs and favourite "
+        "artists: call it first when asked for songs they would like), devices, login (first time). Playing opens Spotify if it is closed. device = where to play (e.g. phone).",
         {
             "action": {"type": "string", "enum": list(ACTIONS)},
             "on": {"type": "boolean", "description": "shuffle: true = on, false = off; leave out to flip."},
@@ -581,11 +592,14 @@ TOOLS = [
             "level": {"type": "integer", "description": "volume: 0-100"},
             "change": {"type": "integer", "description": "volume: percent points to add (negative = quieter)."},
             "mute": {"type": "boolean", "description": "volume: true = mute Spotify, false = unmute."},
-            "query": {"type": "string", "description": "find / queue / like / add_to_playlist: what to look "
-                                                       "for, e.g. 'Tarkan Şımarık', 'Tarkan', 'chill'."},
+            "query": {"type": "string", "description": "find / search / queue / like / add_to_playlist / add_from_search: what to look "
+                                                       "for, e.g. 'Tarkan Şımarık', 'Tarkan', 'chill'. "
+                                                       "add_to_playlist: one song or several separated by ';' "
+                                                       "(name + artist each); 'current' = the song playing now."},
             "kind": {"type": "string", "enum": ["track", "artist", "album", "playlist", "mine", "liked"],
-                     "description": "find: what query names (default track)."},
-            "playlist": {"type": "string", "description": "add_to_playlist: the user's playlist name."},
+                     "description": "find / search: what query names (default track)."},
+            "playlist": {"type": "string", "description": "add_to_playlist / add_from_search / add_from_taste / playlists: the user's playlist name."},
+            "count": {"type": "integer", "description": "add_from_search / add_from_taste: how many songs to add (default 5, at most 10)."},
             "device": {"type": "string", "description": "find: where to play: pc (default), phone, or a name."},
         },
         ["action"],

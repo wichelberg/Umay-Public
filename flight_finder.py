@@ -178,7 +178,7 @@ REQUEST_SCHEMA = {"type": "object", "properties": {
 
 PLACE_MINUTES = 30      # the PC's city by IP is looked up again this often (the owner travels), like the weather's
 _here = {"name": "", "country": "", "at": 0.0}
-NO_ORIGIN = "I couldn't tell where you fly from, dear: say \"from <city>\", or set UMAY_FLIGHT_FROM."
+NO_ORIGIN = "I couldn't tell where you fly from: say \"from <city>\", or set UMAY_FLIGHT_FROM."
 
 
 def here(now=None):
@@ -610,5 +610,5 @@ def start(text, tell=tell):
         return "I'm already looking for flights; I'll send that list first."
     _job["thread"] = threading.Thread(target=run, args=(text, tell), name="flight-finder", daemon=True)
     _job["thread"].start()
-    return ("Looking for flights now, dear: I'll check each day in the background and send you the cheapest "
+    return ("Looking for flights now: I'll check each day in the background and send you the cheapest "
             "sensible ones in a few minutes.")

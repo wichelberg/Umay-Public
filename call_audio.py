@@ -39,17 +39,17 @@ class CableEar:
     def __init__(self):
         import sounddevice
 
-        found = [i for i, d in enumerate(sounddevice.query_devices())
-                 if d["max_input_channels"] > 0 and CABLE_EAR.lower() in d["name"].lower()]
-        if not found:
-            raise RuntimeError(f"no input device called {CABLE_EAR!r}")
+        import audio_devices
+
+        # WASAPI (audio_devices.lasting): an MME number from Umay's start may measure another device by now
+        device, extra = audio_devices.lasting(CABLE_EAR, audio_devices.INPUT)
         self._peak = 0.0
 
         def callback(block, frames, when, status):
             self._peak = max(self._peak, float(np.abs(block).max()))
 
-        self._stream = sounddevice.InputStream(device=found[0], channels=1, samplerate=48000, dtype="float32",
-                                               callback=callback)
+        self._stream = sounddevice.InputStream(device=device, channels=1, samplerate=48000, dtype="float32",
+                                               callback=callback, extra_settings=extra)
         self._stream.start()
 
     def peak(self):
