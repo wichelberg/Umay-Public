@@ -30,6 +30,21 @@
       netc=ff969d   USER's neurons, lines and labels in one color (the standby's); SELF stays amber, firing green
       fx=orbit,scan,bokeh   extras, all on by default: the inbox as satellites on an orbit, a band of light while
                     she consolidates or researches, far neurons as soft blurs (fx= turns them off)
+      mem=dust      (with orb=1; the owner's request 2026-11-30, the network had grown chaotic) the conversations are
+                    not neurons: each is a grain of a dust that flows round inside her ring, in place of the star dust
+                    (amber while read, green when used, the last days' brighter, a new one rises from the centre); the
+                    Memories neuron is gone; the facts fill a bigger ball evenly. Its own settings:
+        fit=.82     how much of the ring the ball takes;  dustin=.82  where the dust starts (of the ring; it reaches .97)
+        even=1      the facts on evenly spread places, neighbours kept (even=0: where the physics left them)
+        evenp=.3    the places' density from the centre out (1/3 even in volume; less: more towards the edge)
+        motes=3     faint specks round each grain (0-6), so the dust reads as a cloud
+        group=0     each sub-area (Interests > Followed ...) in one region of the even ball (0 as the physics .. 1 by its hub)
+        clump=0     each sub-area drawn together (0 even .. .9 tight balls)
+        blend=0     the even place mixed with the physics' one (0 even .. 1 as the physics left it)
+    nsize=1         the neurons' size (any mode; .5 = half)
+    tint=0          (orb=1) the neurons take her state's colour like a filter: USER's fully at 1, SELF's amber part of
+                    the way; the reading signal stays amber and firing green (the owner, 2026-11-30)
+        tight=0     the default here (spread)
     for screenshots and tests only:
       rot=0.6       a fixed turn instead of spinning;  seed=7  the same layout on every load
       tshift=ms     moves the extras' clock;  scan=1  the scan band always;  orbc=hex  the ring's color
@@ -149,7 +164,22 @@ const CFG = {
   netc: Q.get('netc') || null,                    // the network's color (hex, no #): USER's neurons and lines
   // sphere extras (comma list): orbit = the inbox circles the sphere like satellites; scan = a band of light sweeps
   // over it while she consolidates or researches (scan=1 shows it always); bokeh = far neurons are soft blurs
-  fx: new Set((Q.has('fx') ? Q.get('fx') : 'orbit,scan,bokeh').split(',').filter(Boolean)),   // all three: the owner's pick 2026-11-21 scan: Q.get('scan') === '1',
+  fx: new Set((Q.has('fx') ? Q.get('fx') : 'orbit,scan,bokeh').split(',').filter(Boolean)),   // all three: the owner's pick 2026-11-21
+  scan: Q.get('scan') === '1',
+  // mem=dust (the owner, 2026-11-30: the network had grown chaotic): the conversations are no longer neurons but a
+  // dust that flows inside her ring, in place of the star dust; the Memories neuron is gone (the ring is where the
+  // memories gather), and the facts fill a bigger, even ball
+  dust: Q.get('mem') === 'dust',
+  dustIn: Math.min(.95, Math.max(0, num('dustin', .82))),   // where the dust starts, of the ring (it reaches .97)
+  even: Q.get('even') !== '0',                              // the facts spread evenly from the centre out
+  nsize: Math.max(.2, Math.min(2, num('nsize', 1))),       // the neurons' size (1 = as before)
+  tint: Math.max(0, Math.min(1, num('tint', 0))),           // the neurons take her state's colour (orb=1; 1 = fully)
+  // mem=dust, even: GROUP pulls each neuron towards its group's hub (the area's sub-area, e.g. Interests > Followed)
+  // before it is matched to an even place, so each group gets one region of the ball; CLUMP then draws each group's
+  // places towards their middle (small clusters with room between); BLEND mixes the even place with the physics' one
+  group: Math.max(0, Math.min(1, num('group', 0))),
+  clump: Math.max(0, Math.min(.9, num('clump', 0))),
+  blend: Math.max(0, Math.min(1, num('blend', 0))),
   tshift: num('tshift', 0),                        // ms added to the extras' clock: frames of one motion, for screenshots
   bench: Q.get('bench') === '1'                   // times 300 frames once the data is in: the result goes in the title
 };
@@ -164,7 +194,11 @@ if (Q.has('seed')) {   // seed=N: the same layout on every load (screenshots of 
 // the same ones; only the places change. The physics stops once it has settled: a frame then only turns and projects.
 // TIGHT: how clustered the inside is: each area's facts closer around it (0 = spread out, the first look; 1 = tight,
 // the owner's pick 2026-11-21)
-const SPH = { R: 260, IN: 0.72, TILT: 0.38, PERSP: 3.2, FIT: 0.86, TIGHT: Math.min(1, Math.max(0, num('tight', 1))) };
+const SPH = { R: 260, IN: 0.72, TILT: 0.38, PERSP: 3.2, FIT: 0.86, TIGHT: Math.min(1, Math.max(0, num('tight', CFG.dust ? 0 : 1))) };
+// mem=dust: no shell of conversations, so the facts reach the sphere's edge (IN 1) and the sphere is fitted to `fit` of
+// the ring; EVEN: the density's exponent (1/3 = even through the volume, less = more of them towards the edge)
+if (CFG.dust) { SPH.IN = 1; SPH.FIT = num('fit', .82); }   // .82 / dustin .82: the owner's pick "A" 2026-11-30
+const EVEN_P = num('evenp', .3);
 const lerp = (p, q, t) => p + (q - p) * t;
 // R: of min(W, H); NET: how far out the network may reach, of the ring; MAXZ: the closest zoom (px per unit):
 // a small memory is shown up close and the camera backs off slowly as it grows (the owner, 2026-11-08)
@@ -199,24 +233,73 @@ const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[
 // netc (the owner, 2026-11-21: the neurons in the standby's color): USER's neurons, lines and labels in that color.
 // SELF stays amber and what fires stays green: they mean something else.
 const hex3 = h => [0, 2, 4].map(i => parseInt(String(h).replace('#', '').substr(i, 2), 16) || 0);
-const NET = CFG.netc ? hex3(CFG.netc) : null, WHITE = [255, 255, 255];
-if (NET) { COL.user = NET; COL.leaf = mix(NET, WHITE, .4); }
-const PAL = {
-  cold: NET ? mix(NET, WHITE, .3) : [170, 200, 210], tree: NET ? mix(NET, [120, 110, 120], .4) : [120, 170, 185],
-  rel: NET || [41, 198, 230], core: NET ? mix(NET, WHITE, .6) : [205, 238, 246], rootCore: NET ? mix(NET, WHITE, .82) : [239, 252, 255],
-  label: NET ? mix(NET, WHITE, .25) : [120, 220, 245], cat: NET ? mix(NET, WHITE, .3) : [150, 205, 220]
-};
+const NET = CFG.netc ? hex3(CFG.netc) : null, WHITE = [255, 255, 255], AMBER = [242, 184, 75];
+const PAL = {};
+// the network's colours from one colour (USER's) and SELF's neurons' own (amber, or tinted: see tint=). The reading
+// signal and the inbox stay amber (COL.self) and firing stays green: those mean something
+function paint(net, selfN) {
+  if (net) { COL.user = net; COL.leaf = mix(net, WHITE, .4); }
+  Object.assign(PAL, {
+    cold: net ? mix(net, WHITE, .3) : [170, 200, 210], tree: net ? mix(net, [120, 110, 120], .4) : [120, 170, 185],
+    rel: net || [41, 198, 230], core: net ? mix(net, WHITE, .6) : [205, 238, 246], rootCore: net ? mix(net, WHITE, .82) : [239, 252, 255],
+    label: net ? mix(net, WHITE, .25) : [120, 220, 245], cat: net ? mix(net, WHITE, .3) : [150, 205, 220],
+    self: selfN, selfCore: mix(selfN, WHITE, .55)
+  });
+  GLOW.user = sprite(COL.user); GLOW.selfN = sprite(selfN);
+}
 function sprite(c) {
   const s = document.createElement('canvas'); s.width = s.height = 64;
   const g = s.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
   gr.addColorStop(0, rgba(c, .95)); gr.addColorStop(.22, rgba(c, .35)); gr.addColorStop(1, rgba(c, 0));
   g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return s;
 }
-const GLOW = { user: sprite(COL.user), self: sprite(COL.self), hot: sprite(COL.hot) };
+const GLOW = { self: sprite(COL.self), hot: sprite(COL.hot) };
+paint(NET, AMBER);
+// tint=1 (the owner, 2026-11-30: pink neurons under a purple "thinking" ring looked odd): the neurons take her state's
+// colour, as a filter: USER's fully (at tint=1), SELF's amber only TINT_SELF of the way, so the two stay apart.
+// The change fades in over about half a second
+const TINT_SELF = .45;
+const tint = { cur: null, base: (NET || COL.user).slice() };
+function tintStep() {
+  if (!(CFG.tint > 0)) return;
+  const want = mix(tint.base, orbState.color, CFG.tint);
+  if (!tint.cur) tint.cur = want.slice();
+  const d = Math.abs(want[0] - tint.cur[0]) + Math.abs(want[1] - tint.cur[1]) + Math.abs(want[2] - tint.cur[2]);
+  if (d < 1.5 && tint.done) return;
+  tint.cur = d < 1.5 ? want : mix(tint.cur, want, .18);
+  tint.done = d < 1.5;
+  paint(tint.cur, mix(AMBER, tint.cur, TINT_SELF * CFG.tint));
+}
 const HAS_LS = 'letterSpacing' in ctx;
 
 /* ---------- durum ---------- */
 const nodes = new Map();
+// mem=dust: one grain per conversation, kept by id; its place comes from a hash of the id, so it is the same on every
+// load and a feed never shuffles the dust
+const grains = new Map();
+// SPEED rad/s; DENSE < 1: more of them near the ring; MOTES: faint specks round each grain
+const DUST = { SPEED: .05, DENSE: .6, FRESH_MS: 3 * 864e5, RISE_MS: 3500, MOTES: Math.max(0, Math.min(6, num('motes', 3))) };
+const isGrain = d => CFG.dust && d.type === 'episode';
+function hash01(s, k) {
+  let h = 2166136261 ^ k;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  h = Math.imul(h ^ h >>> 15, 2246822507); h = Math.imul(h ^ h >>> 13, 3266489909);
+  return ((h ^ h >>> 16) >>> 0) / 4294967296;
+}
+function grainFor(n) {
+  let g = grains.get(n.id);
+  if (!g) {
+    const id = String(n.id);
+    g = { u: hash01(id, 1), a: hash01(id, 2) * 6.2832, ph: hash01(id, 3) * 6.2832, w: .6 + hash01(id, 4) * .8,
+          s: .7 + hash01(id, 5) * .9, born: firstLoad ? -1e12 : performance.now(), flash: 0, read: 0, sx: 0, sy: 0,
+          // its motes: faint specks drifting round it, so the dust reads as a cloud and not as single dots
+          m: Array.from({ length: DUST.MOTES }, (_, k) => [(hash01(id, 10 + k) - .5) * .05, (hash01(id, 20 + k) - .5) * .05,
+                                                          .5 + hash01(id, 30 + k), hash01(id, 40 + k) * 6.2832]) };
+    grains.set(n.id, g);
+  }
+  g.n = n;
+  return g;
+}
 let sim = [], inbox = [], edges = [], extraEdges = [];
 let alpha = 1, userRoot = null, selfRoot = null, memNode = null, firstLoad = true;
 // orb mode, the owner's sketch (2026-11-08): SELF and USER side by side like two stars, PIN apart from the
@@ -243,7 +326,7 @@ function merge(data) {
   const ids = new Set(inc.map(d => d.id));
   for (const [id, n] of [...nodes]) {
     if (ids.has(id)) continue;
-    if (!firstLoad && n.status !== 'inbox') ghosts.push({ x: CFG.sphere ? n.fx || 0 : n.x, y: CFG.sphere ? n.fy || 0 : n.y, t: performance.now() });
+    if (!firstLoad && n.status !== 'inbox' && !isGrain(n) && sim.includes(n)) ghosts.push({ x: CFG.sphere ? n.fx || 0 : n.x, y: CFG.sphere ? n.fy || 0 : n.y, t: performance.now() });
     nodes.delete(id);
   }
 
@@ -283,6 +366,7 @@ function create(d) {
            n.z = (p.z || 0) + (Math.random() - .5) * r; }
   else { n.x = (Math.random() - .5) * 80; n.y = (Math.random() - .5) * 80; n.z = (Math.random() - .5) * 80; }
   nodes.set(d.id, n);
+  if (isGrain(d)) return;                          // a grain arrives in the dust (drawOrb), not in the network
   if (!firstLoad) { reheat(.35); if (n.status !== 'inbox') bloom(n, now); }
 }
 function bloom(n, now) { n.born = now; stats.last = n; ripples.push({ n, t: now }); }
@@ -297,25 +381,40 @@ function apply(n, d) {
   n.acc = +d.accessed || 0;
   n.created = +d.created || 0;
   n.status = d.status || 'placed';
-  if (wasInbox && n.status !== 'inbox' && !firstLoad) { bloom(n, performance.now()); reheat(.4); }
+  if (wasInbox && n.status !== 'inbox' && !firstLoad && !isGrain(n)) { bloom(n, performance.now()); reheat(.4); }
 }
 function rebuild() {
   sim = []; inbox = []; edges = []; userRoot = selfRoot = memNode = null;
+  // mem=dust: the conversations are grains and the Memories neuron is not drawn (the ring holds them now)
+  let memHidden = null;
+  if (CFG.dust) {
+    for (const n of nodes.values()) if (n.type === 'root' && n.branch !== 'self') userRoot = n;
+    memHidden = [...nodes.values()].find(n => n.id === 'u:memories' || (n.type === 'category' && n.label === 'Memories'
+                                         && n.parent === (userRoot && userRoot.id))) || null;
+    userRoot = null;
+  }
+  const live = new Set();
   for (const n of nodes.values()) {
     n.deg = 0;
+    if (CFG.dust && n.status !== 'inbox' && (n.type === 'episode' || n === memHidden)) {
+      if (n !== memHidden) { grainFor(n); live.add(n.id); }
+      continue;
+    }
     (n.status === 'inbox' ? inbox : sim).push(n);
     if (n.type === 'root') { if (n.branch === 'self') selfRoot = n; else userRoot = n; }
   }
-  for (const n of sim) { const pth = pathOf(n); n.depth = pth.length - 1; n.cat = pth[1] || null; }
+  for (const id of [...grains.keys()]) if (!live.has(id)) grains.delete(id);
+  const inSim = new Set(sim);
+  for (const n of sim) { const pth = pathOf(n); n.depth = pth.length - 1; n.cat = pth[1] || null; n.grp = pth[2] || pth[1] || null; }
   for (const n of sim) {
     const p = n.parent && nodes.get(n.parent);
-    if (p && p.status !== 'inbox') edges.push({ a: p, b: n, k: 'tree' });
+    if (p && inSim.has(p)) edges.push({ a: p, b: n, k: 'tree' });
   }
   for (const e of extraEdges) {
     const a = nodes.get(e.source), b = nodes.get(e.target);
-    if (a && b && a !== b && a.status !== 'inbox' && b.status !== 'inbox') edges.push({ a, b, k: 'rel' });
+    if (a && b && a !== b && inSim.has(a) && inSim.has(b)) edges.push({ a, b, k: 'rel' });
   }
-  if (CFG.orb) memNode = sim.find(n => n.id === 'u:memories' || (n.type === 'category' && n.label === 'Memories'
+  if (CFG.orb && !CFG.dust) memNode = sim.find(n => n.id === 'u:memories' || (n.type === 'category' && n.label === 'Memories'
                                    && n.parent === (userRoot && userRoot.id))) || null;
   if (userRoot && selfRoot && memNode) {
     edges.push({ a: memNode, b: selfRoot, k: 'bond' });                   // Memories <-> Self; Memories <-> User
@@ -325,7 +424,7 @@ function rebuild() {
     n.i = i;
     n.q = 1 + Math.sqrt(n.deg) * .6;
     n.hub = n.type === 'root' || n.type === 'category' || n.deg >= 6;
-    n.r = (n.type === 'root' ? 5.5 : Math.min(6, 1.1 + Math.sqrt(n.deg) * .5 + n.imp * 1.2)) * (CFG.orb ? 1.6 : 1);
+    n.r = (n.type === 'root' ? 5.5 : Math.min(6, 1.1 + Math.sqrt(n.deg) * .5 + n.imp * 1.2)) * (CFG.orb ? 1.6 : 1) * CFG.nsize;
   });
   for (const n of sim) n.shell = CFG.sphere && n.type === 'episode';
   for (const e of edges) {
@@ -445,7 +544,8 @@ function tick3() {
     }
   }
   // the hubs keep apart, so the areas don't sit in one lump
-  const hubs = inner.filter(n => n.hub), HK = 160 * a;   // the areas stay apart however tight each one is
+  // the areas stay apart however tight each one is (mem=dust: less, so they don't carve gaps in the even ball)
+  const hubs = inner.filter(n => n.hub), HK = (CFG.dust ? 40 : 160) * a;
   for (let i = 0; i < hubs.length; i++) for (let j = i + 1; j < hubs.length; j++) {
     const p = hubs[i], q = hubs[j];
     const dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z, d2 = dx * dx + dy * dy + dz * dz;
@@ -494,9 +594,15 @@ function fromSelf(n) {
 }
 const sparks = [];                                   // delayed single-neuron flashes
 function fire(ev) {
-  const list = (ev.nodes || []).map(id => nodes.get(id)).filter(n => n && n.status !== 'inbox');
-  if (!list.length) return;
   const t = performance.now();
+  // mem=dust: a conversation in the event lights its grain (amber while she reads it, green otherwise)
+  for (const id of ev.nodes || []) {
+    const g = grains.get(id); if (!g) continue;
+    if (ev.type === 'retrieve') g.read = 1; else g.flash = 1;
+    lastActivity = t;
+  }
+  const list = (ev.nodes || []).map(id => nodes.get(id)).filter(n => n && n.status !== 'inbox' && !grains.has(n.id));
+  if (!list.length) return;
   if (ev.type === 'retrieve') {
     let path = fromSelf(list[0]);
     for (let k = 1; k < list.length; k++) path = path.concat(treePath(list[k - 1], list[k]).slice(1));
@@ -518,10 +624,77 @@ function fire(ev) {
 let lastActivity = -1e9;
 
 /* ---------- Umay's ring (orb=1) ---------- */
+// mem=dust: her memories (the conversations) as a dust that flows round inside her ring, one grain each. A grain's
+// own speed and a slow wobble let them drift past each other; a new one rises from the centre out to its place;
+// the last days' ones are brighter; one she reads glows amber, one used lately green, like the neurons
+const dustSprites = new Map();
+function dustSprite(c) {
+  const k = c.join(','); let s = dustSprites.get(k);
+  if (!s) { if (dustSprites.size > 16) dustSprites.clear(); dustSprites.set(k, s = sprite(c)); }
+  return s;
+}
+function drawDust(ox, oy, R, now, c) {
+  const t = (now + CFG.tshift) / 1000, nowMs = Date.now(), r0 = CFG.dustIn, span = .97 - r0;
+  const haze = dustSprite(c), pale = mix(c, WHITE, .5);
+  const tails = [], motes = [[], []], dots = [[], [], []];   // batched: one fill per strength
+  ctx.globalCompositeOperation = 'lighter';
+  for (const g of grains.values()) {
+    const rb = r0 + span * Math.pow(g.u, DUST.DENSE);
+    const sp = DUST.SPEED * g.w * (1.3 - .4 * rb);
+    const a = g.a + t * sp + .04 * Math.sin(t * .3 * g.w + g.ph);
+    let r = rb + .012 * Math.sin(t * .5 * g.w + g.ph * 1.7), rise = 0;
+    const age = now - g.born;
+    if (age < DUST.RISE_MS) { const p = age / DUST.RISE_MS, e = 1 - (1 - p) ** 3; r = .06 + (r - .06) * e; rise = 1 - p; }
+    const fresh = g.n.created ? Math.exp(-Math.max(0, nowMs - g.n.created) / DUST.FRESH_MS) : 0;
+    const used = g.n.acc ? Math.exp(-Math.max(0, nowMs - g.n.acc) / 900000) : 0;
+    g.read *= .975; g.flash *= .962;
+    const x = ox + Math.cos(a) * r * R, y = oy + Math.sin(a) * r * R;
+    g.sx = x; g.sy = y;
+    const tw = .5 + .5 * Math.sin(t * g.w * 1.3 + g.ph);
+    // the cloud: a soft blur under each grain, so where they gather it reads as a haze
+    const hz = (26 + 10 * fresh + 14 * rise) * g.s;
+    ctx.globalAlpha = .1 + .1 * fresh + .3 * rise;
+    ctx.drawImage(haze, x - hz / 2, y - hz / 2, hz, hz);
+    const hot = Math.max(g.read, g.flash, used);
+    if (hot > .04) {
+      const hs = 26 * (.6 + hot);
+      ctx.globalAlpha = Math.min(1, hot * 1.1);
+      ctx.drawImage(g.read > Math.max(g.flash, used) ? GLOW.self : GLOW.hot, x - hs / 2, y - hs / 2, hs, hs);
+    }
+    // a short tail behind it, the way it flows
+    const ta = a - Math.min(.02, sp * .25) * (1 + fresh);
+    tails.push(x, y, ox + Math.cos(ta) * r * R, oy + Math.sin(ta) * r * R, .1 + .25 * fresh);
+    if (grains.size < 3000) for (const [da, dr, mw, mp] of g.m) {
+      const ma = a + da + .02 * Math.sin(t * mw + mp), mr = (r + dr + .006 * Math.cos(t * mw * .8 + mp)) * R;
+      motes[Math.sin(t * mw * 1.7 + mp) > 0 ? 1 : 0].push(ox + Math.cos(ma) * mr - .5, oy + Math.sin(ma) * mr - .5);
+    }
+    const sz = g.s * (1 + .8 * fresh + rise);
+    dots[rise || fresh > .3 ? 2 : tw > .5 ? 1 : 0].push(x - sz / 2, y - sz / 2, sz);
+  }
+  for (let k = 0; k < 2; k++) {
+    ctx.beginPath(); const m = motes[k];
+    for (let i = 0; i < m.length; i += 2) ctx.rect(m[i], m[i + 1], 1, 1);
+    ctx.globalAlpha = k ? .32 : .18; ctx.fillStyle = rgba(c, 1); ctx.fill();
+  }
+  for (let k = 0; k < 3; k++) {   // dim, twinkling, the last days' (pale)
+    ctx.beginPath(); const d = dots[k];
+    for (let i = 0; i < d.length; i += 3) ctx.rect(d[i], d[i + 1], d[i + 2], d[i + 2]);
+    ctx.globalAlpha = [.4, .6, .95][k]; ctx.fillStyle = rgba(k === 2 ? pale : c, 1); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.lineWidth = .8;
+  for (const [lo, hi] of [[0, .2], [.2, 1]]) {   // two strengths, two strokes
+    ctx.beginPath();
+    for (let i = 0; i < tails.length; i += 5) if (tails[i + 4] >= lo && tails[i + 4] < hi) { ctx.moveTo(tails[i], tails[i + 1]); ctx.lineTo(tails[i + 2], tails[i + 3]); }
+    ctx.strokeStyle = rgba(c, lo ? .3 : .14); ctx.stroke();
+  }
+}
+
 function drawOrb(ox, oy, R, now) {
   const c = orbState.color, t = now / 1000, lv = Math.min(1, orbState.level || 0);
+  if (CFG.dust) drawDust(ox, oy, R, now, c);
   // star dust inside the ring: tiny, slow, twinkling (her inner effects, small so the memory shows through)
-  for (const st of stars) {
+  else for (const st of stars) {
     st.a += st.w * 16;
     const a = st.a + rot * .3, r = st.r * R;
     const tw = .25 + .75 * (.5 + .5 * Math.sin(t * st.tw + st.ph));
@@ -580,6 +753,48 @@ window.cortexOrb = s => {
 };
 
 /* ---------- render ---------- */
+// mem=dust, even: the springs lump the areas (a big one round its hub, the middle crowded). Drawn, each neuron sits
+// instead on one of N places spread evenly through the ball (radius ~ rank^EVEN_P, directions from the R2 sequence),
+// matched to where the physics left it by halving both sets along the same axis again and again: who is near whom
+// stays, the areas stay whole, and the density is even. Moves to a new place glide (the shown place follows it)
+let slotsFor = -1, slotsAt = 0;
+function evenSlots() {
+  const list = sim.filter(n => n !== userRoot), N = list.length, pts = [];
+  for (let i = 0; i < N; i++) {
+    const r = SPH.R * Math.pow((i + .5) / N, EVEN_P), u = (.5 + i * .7548776662) % 1, v = (.5 + i * .5698402910) % 1;
+    const z = 1 - 2 * u, q = Math.sqrt(Math.max(0, 1 - z * z)), a = v * 6.2832;
+    pts.push([r * q * Math.cos(a), r * z, r * q * Math.sin(a)]);
+  }
+  // the key it is matched by: its own place, pulled towards its group's hub by GROUP
+  for (const n of list) {
+    n.key = [n.x, n.y, n.z];
+    const h = n.grp && n.grp !== n ? n.grp : null;
+    if (CFG.group > 0 && h) { n.key[0] += (h.x - n.x) * CFG.group; n.key[1] += (h.y - n.y) * CFG.group; n.key[2] += (h.z - n.z) * CFG.group; }
+  }
+  const P = n => n.key;
+  (function split(ns, ps) {
+    if (ns.length === 1) { ns[0].slot = ps[0]; return; }
+    if (!ns.length) return;
+    let ax = 0, best = -1;   // the nodes' longest side
+    for (let k = 0; k < 3; k++) {
+      let lo = Infinity, hi = -Infinity;
+      for (const n of ns) { const v = P(n)[k]; if (v < lo) lo = v; if (v > hi) hi = v; }
+      if (hi - lo > best) { best = hi - lo; ax = k; }
+    }
+    ns.sort((p, q) => P(p)[ax] - P(q)[ax]); ps.sort((p, q) => p[ax] - q[ax]);
+    const h = ns.length >> 1;
+    split(ns.slice(0, h), ps.slice(0, h)); split(ns.slice(h), ps.slice(h));
+  })(list, pts);
+  if (CFG.clump > 0) {   // each group's places drawn towards their middle
+    const mid = new Map();
+    for (const n of list) { const g = n.grp || n, m = mid.get(g) || [0, 0, 0, 0]; for (let i = 0; i < 3; i++) m[i] += n.slot[i]; m[3]++; mid.set(g, m); }
+    for (const n of list) {
+      const m = mid.get(n.grp || n); if (m[3] < 3) continue;
+      n.slot = n.slot.map((v, i) => v + (m[i] / m[3] - v) * CFG.clump);
+    }
+  }
+  slotsFor = sim.length;
+}
 const cam = { s: 1, R: 300 };
 let rot = 0, lastF = 0, view = null, firing = 0;
 
@@ -592,14 +807,16 @@ function frame(now) {
   if (now - lastF < 1000 / CFG.fps - 2) return;
   const dt = Math.min(100, now - (lastF || now)); lastF = now;
   if (!CFG.sphere) tick();
-  else if (alpha > .012) tick3();     // settled: no physics, the frame only turns and projects
+  else if (alpha > .012) tick3();
+  tintStep();     // settled: no physics, the frame only turns and projects
 
   const ds = CFG.sphere ? [] : sim.map(n => Math.hypot(n.x, n.y)).sort((a, b) => a - b);
   // orb mode fits every neuron inside her star dust (ORB.NET); the camera backs off slowly as the memory grows
   // (sphere: the shell's nearest point, which the perspective makes bigger, is what has to fit)
-  const R = CFG.sphere ? SPH.R * SPH.PERSP / (SPH.PERSP - 1)
+  // (mem=dust: the ball's edge on screen, so FIT is how much of the ring the ball takes)
+  const R = CFG.sphere ? SPH.R * (CFG.dust ? SPH.PERSP / Math.sqrt(SPH.PERSP * SPH.PERSP - 1) : SPH.PERSP / (SPH.PERSP - 1))
     : Math.max(CFG.orb ? 40 : 80, ds.length ? ds[Math.floor((ds.length - 1) * (CFG.orb ? 1 : .985))] : 80);
-  cam.R += (R - cam.R) * .04;
+  cam.R = CFG.sphere && !cam.fit ? R : cam.R + (R - cam.R) * .04;   // the sphere's size is known from the start
   // orb mode: her ring is fixed to the screen, the network is fitted inside it (title above, clock below)
   const orbR = Math.min(W, H) * ORB.R * CFG.scale;
   const ts = CFG.orb ? Math.min(ORB.MAXZ, orbR * (CFG.sphere ? SPH.FIT : ORB.NET) / (cam.R + 12))
@@ -623,11 +840,20 @@ function frame(now) {
     // the scan band: a latitude going down the sphere and back, only while she works on the memory
     const scanning = CFG.fx.has('scan') && (CFG.scan || stats.state === 'consolidating' || stats.state === 'researching');
     scanY = scanning ? -SPH.R * Math.cos((now + CFG.tshift) / 3200) : null;
+    const even = CFG.dust && CFG.even && sim.length > 20;
+    if (even && (slotsFor !== sim.length || (alpha > .012 && now - slotsAt > 1000))) { evenSlots(); slotsAt = now; }
     sim.forEach((n, i) => {
+      let ex = n.x, ey = n.y, ez = n.z;
+      if (even && n.slot) {   // the shown place glides to its slot (at once on the first frame)
+        if (!n.shown) n.shown = n.slot.slice();
+        else for (let k = 0; k < 3; k++) n.shown[k] += (n.slot[k] - n.shown[k]) * .06;
+        [ex, ey, ez] = n.shown;
+        if (CFG.blend) { ex += (n.x - ex) * CFG.blend; ey += (n.y - ey) * CFG.blend; ez += (n.z - ez) * CFG.blend; }
+      }
       // lit by the band in the network's own color (not flash: that is green, means real activity and lights the lines)
-      n.sg = Math.max((n.sg || 0) * .93, scanY !== null ? Math.max(0, 1 - Math.abs(n.y - scanY) / 14) : 0);
-      const x1 = n.x * cy + n.z * sy, z1 = -n.x * sy + n.z * cy;
-      const y1 = n.y * ct - z1 * st, z2 = n.y * st + z1 * ct, k = P / (P + z2);
+      n.sg = Math.max((n.sg || 0) * .93, scanY !== null ? Math.max(0, 1 - Math.abs(ey - scanY) / 14) : 0);
+      const x1 = ex * cy + ez * sy, z1 = -ex * sy + ez * cy;
+      const y1 = ey * ct - z1 * st, z2 = ey * st + z1 * ct, k = P / (P + z2);
       kept[i * 3] = n.x; kept[i * 3 + 1] = n.y; kept[i * 3 + 2] = n.r;
       n.pz = z2 / SPH.R;                               // -1 nearest .. 1 farthest
       n.x = n.fx = x1 * k; n.y = n.fy = y1 * k; n.r *= k * k;   // near ones bigger: depth reads at a glance
@@ -788,7 +1014,7 @@ function frame(now) {
   }
 
   // cold neurons (batched)
-  const rMin = (CFG.orb ? 2.2 : .9) * px;
+  const rMin = (CFG.orb ? 2.2 : .9) * px * CFG.nsize;
   for (const br of ['user', 'self']) for (let L = CFG.sphere ? LAYERS - 1 : 0; L >= 0; L--) {   // sphere: far ones first, fainter
     ctx.beginPath();
     for (const n of sim) {
@@ -799,7 +1025,7 @@ function frame(now) {
       ctx.moveTo(n.x + r, n.y); ctx.arc(n.x, n.y, r, 0, 6.2832);
     }
     const a = CFG.sphere ? LAYER_A[L] : 1;
-    ctx.fillStyle = br === 'user' ? rgba(PAL.cold, .62 * a) : `rgba(242,184,75,${.6 * a})`;
+    ctx.fillStyle = br === 'user' ? rgba(PAL.cold, .62 * a) : rgba(PAL.self, .6 * a);
     ctx.fill();
   }
   if (CFG.sphere && CFG.fx.has('bokeh')) {   // the far ones out of focus: a soft blur instead of a sharp dot
@@ -808,7 +1034,7 @@ function frame(now) {
       if (n.hub || n.heat >= .04 || n.read >= .04 || layer(n) < 3) continue;
       const sz = Math.max(n.r, rMin) * 7;
       ctx.globalAlpha = layer(n) === 3 ? .32 : .2;
-      ctx.drawImage(n.branch === 'self' ? GLOW.self : GLOW.user, n.x - sz / 2, n.y - sz / 2, sz, sz);
+      ctx.drawImage(n.branch === 'self' ? GLOW.selfN : GLOW.user, n.x - sz / 2, n.y - sz / 2, sz, sz);
     }
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
   }
@@ -858,7 +1084,7 @@ function frame(now) {
   ctx.globalCompositeOperation = 'lighter';
   for (const n of sim) {
     if (n.hub && !(n === selfRoot && n.deg <= 1)) {
-      const g = n.branch === 'self' ? GLOW.self : GLOW.user;
+      const g = n.branch === 'self' ? GLOW.selfN : GLOW.user;
       const sz = (n.r * 7 + 10 * px) * (1 + n.heat * .6);
       ctx.globalAlpha = (n.type === 'root' ? .9 : .55) * (CFG.sphere ? .3 + .7 * LAYER_A[layer(n)] : 1);
       ctx.drawImage(g, n.x - sz / 2, n.y - sz / 2, sz, sz);
@@ -893,14 +1119,14 @@ function frame(now) {
         ctx.beginPath(); ctx.arc(n.x, n.y, 5 * px + 2, 0, 6.2832); ctx.stroke();
         continue;
       }
-      ctx.fillStyle = n.branch === 'self' ? '#ffe3a8' : rgba(n.type === 'root' ? PAL.rootCore : PAL.core, CFG.sphere ? .35 + .65 * LAYER_A[layer(n)] : 1);
+      ctx.fillStyle = n.branch === 'self' ? rgba(PAL.selfCore, 1) : rgba(n.type === 'root' ? PAL.rootCore : PAL.core, CFG.sphere ? .35 + .65 * LAYER_A[layer(n)] : 1);
       ctx.beginPath(); ctx.arc(n.x, n.y, Math.max(n.r * .75, 1.4 * px), 0, 6.2832); ctx.fill();
       if (n.type === 'root') {
         ctx.strokeStyle = rgba(PAL.rel, .6); ctx.lineWidth = 1 * px;
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 * px, 0, 6.2832); ctx.stroke();
       }
     } else if (n.heat >= .04 || n.read >= .04) {
-      const base = n.branch === 'self' ? COL.self : COL.leaf;
+      const base = n.branch === 'self' ? PAL.self : COL.leaf;
       const hot = mix(base, COL.hot, Math.min(1, n.heat * 1.4));
       ctx.fillStyle = rgba(mix(hot, COL.self, Math.min(1, n.read * 1.4)), .95);
       ctx.beginPath(); ctx.arc(n.x, n.y, Math.max(n.r, rMin) * (1 + Math.max(n.heat, n.read) * .5), 0, 6.2832); ctx.fill();
@@ -968,7 +1194,7 @@ function frame(now) {
       const dormant = n === selfRoot && n.deg <= 1;
       if (HAS_LS) ctx.letterSpacing = '6px';
       ctx.font = '600 15px Rajdhani, sans-serif';
-      ctx.fillStyle = n.branch === 'self' ? rgba(COL.self, dormant ? .6 : .95) : rgba(PAL.label, .95);
+      ctx.fillStyle = n.branch === 'self' ? rgba(PAL.self, dormant ? .6 : .95) : rgba(PAL.label, .95);
       if (!free(x + 3, y - 20, ctx.measureText(n.label.toUpperCase()).width)) continue;
       ctx.fillText(n.label.toUpperCase(), x + 3, y - 20);
       if (dormant) {
@@ -979,7 +1205,7 @@ function frame(now) {
     } else {
       if (HAS_LS) ctx.letterSpacing = '2.5px';
       ctx.font = '600 10.5px Rajdhani, sans-serif';
-      ctx.fillStyle = n.branch === 'self' ? 'rgba(242,184,75,.75)' : rgba(PAL.cat, CFG.sphere ? .72 * (.45 + .55 * LAYER_A[layer(n)]) : .72);
+      ctx.fillStyle = n.branch === 'self' ? rgba(PAL.self, .75) : rgba(PAL.cat, CFG.sphere ? .72 * (.45 + .55 * LAYER_A[layer(n)]) : .72);
       // push label outside the cluster, away from centre
       const vx = x - ox, vy = y - oy, vl = Math.hypot(vx, vy) || 1;
       const off = Math.min((n.ext || 0) * s, CFG.orb ? 40 : 160) + 14;
@@ -1040,8 +1266,12 @@ addEventListener('mousemove', ev => {
     const nx = CFG.sphere && n.status !== 'inbox' ? n.fx : n.x, ny = CFG.sphere && n.status !== 'inbox' ? n.fy : n.y;
     const d = (nx - wx) ** 2 + (ny - wy) ** 2; if (d < bd) { bd = d; best = n; }
   }
+  if (!best) {   // mem=dust: a grain of her memories
+    let gd = 64;
+    for (const g of grains.values()) { const d = (g.sx - ev.clientX) ** 2 + (g.sy - ev.clientY) ** 2; if (d < gd) { gd = d; best = g.n; } }
+  }
   if (!best) { tip.style.display = 'none'; return; }
-  const path = pathOf(best).slice(0, -1).map(p => p.label.toUpperCase()).join(' › ');
+  const path = grains.has(best.id) ? 'MEMORIES' : pathOf(best).slice(0, -1).map(p => p.label.toUpperCase()).join(' › ');
   tip.innerHTML = '';
   const p = document.createElement('div'); p.className = 'p';
   p.textContent = (best.status === 'inbox' ? 'INBOX · ' : '') + (path || best.branch.toUpperCase());

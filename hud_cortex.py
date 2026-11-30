@@ -26,7 +26,11 @@ FPS = 24
 # orb=1: Umay's ring is the cortex's outer ring (the owner's design, 2026-11-07); hud=0: the page's own info box
 # repeated the HUD's MEMORY panel, one of the things that made the desktop look chaotic.
 # sphere=1 / netc: the 3D sphere in the standby color (the owner's design, 2026-11-21)
-PAGE_ARGS = "src=push&fps={fps}&hudpos={hudpos}&spin=1&orb=1&hud=0&sphere=1&netc=ff969d"
+# mem=dust: the conversations as a dust flowing in her ring, the facts an even, bigger ball (the owner's pick "A", 2026-11-30);
+# nsize=.5 / blend=.5: half-size neurons, their places half even, half the physics' (the owner's picks, 2026-11-30 05:52)
+# tint=1: the neurons take her state's colour like a filter (SELF part of the way; the owner, 2026-11-30 11:33)
+VIEW_ARGS = "orb=1&hud=0&sphere=1&netc=ff969d&mem=dust&nsize=.5&blend=.5&tint=1"
+PAGE_ARGS = "src=push&fps={fps}&hudpos={hudpos}&spin=1&" + VIEW_ARGS
 
 _user32 = ctypes.windll.user32
 _user32.FindWindowW.restype = wintypes.HWND
@@ -154,7 +158,7 @@ class Wallpaper:
         self.view.page().setBackgroundColor(QColor("#000"))
         self.view.setWindowTitle("Umay Cortex")
         url = QUrl.fromLocalFile(str(page_path()))
-        url.setQuery("demo=1&orb=1&hud=0&sphere=1&netc=ff969d" if demo else PAGE_ARGS.format(fps=FPS, hudpos=hudpos))
+        url.setQuery("demo=1&" + VIEW_ARGS if demo else PAGE_ARGS.format(fps=FPS, hudpos=hudpos))
         self.view.load(url)
         self.ready, self.paused, self.last = False, False, None
         self.view.loadFinished.connect(self._loaded)
