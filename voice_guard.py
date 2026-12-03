@@ -48,6 +48,7 @@ import llama_server
 import local_llm
 import npu
 import paths
+import team_state
 import voice
 
 CHECK_SECONDS = 5            # on mains power, read by nvidia-smi (a process each time): a game is noticed in ~10 s
@@ -211,6 +212,25 @@ _started = {"on": False}
 # Called with (mode, suspect) after every reading; suspect: one busy reading already, a game may be
 # starting (wake.py closes the microphone then, without waiting for the second one).
 listeners = []
+# Called with (i18n key, format fields) when game mode starts or ends (game_notice); main.py shows it beside the orb.
+notices = []
+
+
+def game_notice(before, mode, reading):
+    """The owner's line for a game-mode change (2026-12-01: the everyday model sits at 92-95% of the card, so a false
+    "game" from a full card must be visible), else None. Pure. Why it started: the card's memory at the line, its heat,
+    or another program's load."""
+    if (before == "game") == (mode == "game"):
+        return None
+    if mode != "game":
+        return "game_off", {}
+    if reading is None:
+        return "game_on_busy", {"util": "?"}
+    if reading.mem_used >= memory_full() * reading.mem_total:
+        return "game_on_vram", {"pct": round(100 * reading.mem_used / reading.mem_total)}
+    if reading.temp >= _setting("UMAY_HEALTH_GPU_TEMP", 87):
+        return "game_on_temp", {"temp": round(reading.temp)}
+    return "game_on_busy", {"util": round(reading.util)}
 
 
 class _Nvml:
@@ -342,7 +362,10 @@ def _ours_mb(llm_mb):
 
 
 def _ours_busy():
-    return voice.workers_busy() or (local_llm.on() and local_llm.busy()) or (local_llm.llama() and llama_server.busy())
+    """The GPU's load is Umay's own right now. Team mode (2026-12-01): a team worker's request to the big model counts
+    too (team_state.busy: its in-flight marker), else the guard called it a game and stopped the model."""
+    return (voice.workers_busy() or (local_llm.on() and local_llm.busy()) or (local_llm.llama() and llama_server.busy())
+            or (team_state.on() and team_state.busy()))
 
 
 def _llm_mb():
@@ -389,6 +412,7 @@ def apply(mode, reading=None):
     voice.gaming["on"] = mode == "game"
     hud.game(mode == "game")   # the vitals panel says "GAME MODE"
     llama_server.hold["on"] = mode == "game"   # nothing may start the big model again mid-game (llama_server.ensure)
+    team_state.set_game(mode == "game" and team_state.on())   # the team's workers stop with "a game took the GPU"
     if mode == "game" and coding_server.on_gpu():   # the coding model's server leaves the card, even mid-task: the game first
         coding_server.stop(force=True)               # (coding mode goes on from RAM alone: coding_server.ensure, -ngl 0)
         _log(f"game: the coding model's server is stopped on the card ({reading})")
@@ -494,6 +518,9 @@ def _loop():
             mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need, busy_hits(), share)
             if mode != before:
                 _log(f"{before} -> {mode} ({reading})")
+                notice = game_notice(before, mode, reading)
+                for show in notices if notice else ():
+                    show(*notice)
             _say_waiting(mode, reading, ours, need)
             apply(mode, reading)
             for listener in listeners:

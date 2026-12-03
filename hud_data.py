@@ -15,6 +15,7 @@ the API credit log. No Qt: each read_* returns a plain dict, and the HUD calls t
 
 .env: UMAY_WEATHER_LOCATION.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -239,6 +240,23 @@ def models_ram():
     return max(0, total - llama_server.reclaimable_bytes()) / 2 ** 30
 
 
+def read_cooling(path=None, now=None):
+    """Read the Order Wichelberg fan helper's state.json (mode, level, CPU/GPU, RPMs)."""
+    if path is None:
+        path = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "OrderWichelberg" / "state.json"
+    try:
+        data = json.loads(path.read_text())
+        if now is None:
+            now = time.time()
+        if now - path.stat().st_mtime > 20:
+            return None
+        return {"cpu": data.get("cpu"), "cpu_avg": data.get("cpu_avg"), "gpu": data.get("gpu"),
+                "mode": data.get("mode"), "level": data.get("level"),
+                "rpm": [data.get("rpm1"), data.get("rpm2")]}
+    except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+        return None
+
+
 def read_vitals():
     mem = psutil.virtual_memory()
     net = psutil.net_io_counters()
@@ -256,6 +274,7 @@ def read_vitals():
         "ram_models": models_ram(),
         "gpu": read_gpu(), "llm_vram": local_llm.vram_mb() / 1024 if local_llm.on() else 0.0,
         "down": down, "up": up, "uptime": time.time() - psutil.boot_time(),
+        "cooling": read_cooling(),
     }
 
 

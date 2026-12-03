@@ -13,6 +13,7 @@ websockets
 comtypes
 PySide6-Essentials==6.9.1
 PySide6-Addons==6.9.1
+pywinpty
 holidays
 winrt-runtime
 winrt-Windows.Media.Control

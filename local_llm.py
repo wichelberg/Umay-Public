@@ -189,7 +189,11 @@ def idle_minutes():
 
 def dormant():
     """No reply to the owner for idle_minutes() (counted from Umay's start before the first one): voice_guard then
-    lets the model go. Memory work (background) doesn't wake it."""
+    lets the model go. Memory work (background) doesn't wake it. Never in team mode: the team works on the big model
+    while her replies come from the NPU (team_state)."""
+    import team_state
+    if team_state.on():
+        return False
     minutes = idle_minutes()
     last = max(_state["answered"], _state["started"])
     return minutes > 0 and not answering() and time.monotonic() - last > minutes * 60

@@ -228,6 +228,11 @@ class VitalsView(Painted):
         gpu = d.get("gpu")
         x = self.detail or {}
         cols = [(d["cpu"] / 100, C["cyan"], f"{d['cpu']:.0f}%", "CPU", self.shared.data.get("cpu_name", "CPU")[:18])]
+        cooling = d.get("cooling")
+        if cooling and cooling["cpu"] is not None:
+            tcol = C["mint"] if cooling["cpu"] < 70 else C["amber"] if cooling["cpu"] < 85 else C["hot"]
+            avg = f"AVG {cooling['cpu_avg']:.0f}\u00b0" if cooling.get("cpu_avg") is not None else "AVG \u2014"
+            cols.append((cooling["cpu"] / 100, tcol, f"{cooling['cpu']:.0f}\u00b0", "CPU TEMP", avg))
         if gpu:
             tcol = C["mint"] if gpu["temp"] < 70 else C["amber"] if gpu["temp"] < 85 else C["hot"]
             cols += [(gpu["util"] / 100, C["cyan"], f"{gpu['util']:.0f}%", "GPU", gpu["name"][:18]),
@@ -246,7 +251,8 @@ class VitalsView(Painted):
         half = w / 2 - 20
         self._cores(p, x, QRectF(0, y, half, 200))
         self._gpu(p, d, x, QRectF(w / 2 + 20, y, half, 200))
-        self._history(p, QRectF(0, y + 236, w, 150))
+        self._history(p, QRectF(0, y + 236, w - 320, 150))
+        self._cooling(p, d.get("cooling"), QRectF(w - 300, y + 236, 300, 150))
         self._lists(p, d, x, QRectF(0, y + 420, w, h - y - 420))
 
     def _cores(self, p, x, r):
@@ -314,6 +320,30 @@ class VitalsView(Painted):
             box = QRectF(r.left() + i * (cw + gap), r.top() + 30, cw, r.height() - 30)
             chart(p, box.adjusted(0, 18, 0, 0), series, lo, hi, unit=unit)
             text(p, box.left() + 2, box.top() + 12, label, font(11, 600, 2), C["muted"])
+
+    def _cooling(self, p, cooling, r):
+        head(p, r.left(), r.top() + 12, "COOLING", r.width())
+        if not cooling:
+            text(p, r.left(), r.top() + 50, "FAN HELPER OFF", font(12, 600, 2), C["muted"])
+            return
+        mode = (cooling.get("mode") or "").upper()
+        level = cooling.get("level")
+        suffix = " · FULL FANS" if level == "full" else " · AUTO"
+        text(p, r.right(), r.top() + 12, f"{mode}{suffix}", font(11, 400, mono=True), C["muted"], "right")
+        rpm = cooling.get("rpm") or [None, None]
+        fill = C["hot"] if level == "full" else C["cyan"]
+        deg = "\u00b0C"
+        rows = [("FAN 1", rpm[0]), ("FAN 2", rpm[1]),
+                ("TEMPS", f"CPU {n(cooling.get('cpu'), deg)} \u00b7 GPU {n(cooling.get('gpu'), deg)}")]
+        for i, (lab, val) in enumerate(rows):
+            yy = r.top() + 42 + i * 22
+            text(p, r.left(), yy, lab, font(11, 600, 2), C["muted"])
+            value = n(val, " RPM") if i < 2 else val
+            text(p, r.left() + 130, yy, value, font(12, 400, mono=True), C["text"])
+            if i < 2 and val is not None:
+                frac = max(0.0, min(1.0, val / 7000))
+                p.fillRect(QRectF(r.left() + 130, yy + 14, r.width() - 130, 4), color(C["cyan"], 0.12))
+                p.fillRect(QRectF(r.left() + 130, yy + 14, (r.width() - 130) * frac, 4), QColor(fill))
 
     def _lists(self, p, d, x, r):
         procs = x.get("processes") or {}

@@ -81,7 +81,7 @@ def prime():
                             timeout=300)
 
 
-REFUSED = re.compile(r"secrets file|outside the folder|closed to you")
+REFUSED = re.compile(r"secrets file|private data|outside the folder|closed to you")
 REFUSED_LIMIT = 3     # the third refusal of a path ends the task (the first two are told to finish)
 TIMES = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b", re.I)
 
@@ -124,12 +124,15 @@ def compact(messages, limit=None):
 
 
 class Agent:
-    def __init__(self, workspace, task, post=None, on_step=None, stopped=None, history="", ask=None):
+    def __init__(self, workspace, task, post=None, on_step=None, stopped=None, history="", ask=None, system=None,
+                 schema=None):
         """post(body) -> the decoded response (tests give one); on_step(text) is told each action in a line;
         stopped() -> True ends the task between two rounds; history = the conversation so far (coding_chat.context),
         put before the task in the same user message (the system prompt stays the one the server has cached);
-        ask(question) -> the owner's answer, "" when none came (None: nobody to ask)."""
+        ask(question) -> the owner's answer, "" when none came (None: nobody to ask). system / schema (team mode,
+        team_core): another system prompt and action schema (its enum is the actions the grammar allows)."""
         self.ws, self.task, self.history = workspace, task, (history or "").strip()
+        self.system, self.schema = system or SYSTEM, schema or SCHEMA
         self._post = post or self._post_llama
         self._on_step = on_step or (lambda text: None)
         self._stopped = stopped or (lambda: False)
@@ -150,7 +153,7 @@ class Agent:
         journal holds what changed."""
         if not coding_server.available() and self._post == self._post_llama:
             return "The coding model is not set up (UMAY_CODING_MODEL / UMAY_CODING_EXE): I did nothing."
-        messages = [{"role": "system", "content": SYSTEM},
+        messages = [{"role": "system", "content": self.system},
                     {"role": "user", "content": (self.history + "\n\n" if self.history else "") + f"Task: {self.task}"}]
         last, repeats, unreadable, refused = None, 0, 0, 0
         while self.rounds < MAX_ROUNDS:
@@ -160,7 +163,7 @@ class Agent:
             try:
                 data = self._post({"messages": compact(messages), "max_tokens": ROUND_TOKENS, "temperature": 0.1,
                                    "response_format": {"type": "json_schema",
-                                                       "json_schema": {"name": "action", "schema": SCHEMA}}})
+                                                       "json_schema": {"name": "action", "schema": self.schema}}})
                 choice = data["choices"][0]
                 text = choice["message"].get("content") or ""
                 if choice.get("finish_reason") == "length":   # cut off mid-JSON: there is nothing to parse

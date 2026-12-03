@@ -63,6 +63,8 @@ import steam_tools
 import style
 import system_tools
 import task_plan
+import team_mode
+import team_state
 import tool_pick
 import voice
 import voice_confirm
@@ -694,8 +696,9 @@ NPU_DROPS = ("reasoning_effort", "thinking_budget_tokens")   # fields the NPU's 
 def _on_npu(mode):
     """A game has the GPU and the NPU serves a chat model (UMAY_NPU_CHAT): a picking mode's requests go there
     meanwhile. Weaker and slower (qwen3.5:4b: ~8 tokens a second), but it takes none of the game's VRAM. Only a
-    picking mode: its requests are a few hundred tokens, the 71-tool prompt would take the NPU 30 s to read."""
-    return bool(mode.get("picks")) and voice.gaming["on"] and npu.chat_ready()
+    picking mode: its requests are a few hundred tokens, the 71-tool prompt would take the NPU 30 s to read.
+    Team mode too (the owner's choice, 2026-12-01): the big model works for the team meanwhile."""
+    return bool(mode.get("picks")) and (voice.gaming["on"] or team_state.on()) and npu.chat_ready()
 
 
 def _post(mode, body, timeout, background=False):
@@ -1075,6 +1078,10 @@ def _send_message(chat, user_text, source="other"):
         return answer
     if source in ("voice", "box") and coding_mode.asked(user_text):  # "activate coding mode": the coding window
         answer = coding_mode.open_window(source)
+        messages.append({"role": "assistant", "content": answer})
+        return answer
+    if source in ("voice", "box") and team_mode.asked(user_text):    # "ekip modunu aç": the team window (team_mode)
+        answer = team_mode.open_window(source)
         messages.append({"role": "assistant", "content": answer})
         return answer
     files = None if chat.get("pending_plan") else pdf_study.asked(user_text)   # "<folder or file.pdf> çalış": pdf_study.py, before the web research
@@ -2393,11 +2400,18 @@ MIC_HOTKEY = "<ctrl>+<f3>"   # the audio panel: stop / start listening, micropho
 CODING_HOTKEY = os.environ.get("UMAY_CODING_HOTKEY", "").strip() or "<ctrl>+<f7>"
 # The eyes (camera + hand mouse) on / off. Not Ctrl+F9 / F12: VS Code's breakpoint and "go to implementation".
 EYES_HOTKEY = os.environ.get("UMAY_EYES_HOTKEY", "").strip() or "<ctrl>+<f8>"
+# Team mode's window (the owner's pick, 2026-12-01; VS Code uses Ctrl+F10 only while debugging). UMAY_TEAM_HOTKEY changes it.
+TEAM_HOTKEY = os.environ.get("UMAY_TEAM_HOTKEY", "").strip() or "<ctrl>+<f10>"
 
 
 def toggle_coding():
     """Ctrl+F7: the coding window, off the hotkey's thread."""
     threading.Thread(target=coding_mode.toggle_window, daemon=True).start()
+
+
+def toggle_team():
+    """Ctrl+F10: team mode's window (team_mode.hotkey), off the hotkey's thread."""
+    threading.Thread(target=team_mode.hotkey, daemon=True).start()
 
 
 def _toggle_eyes():
@@ -2422,11 +2436,11 @@ def current_language():
 
 def start_ai_assistant():
     """Starts the global hotkeys: Ctrl+F1 the text box, Ctrl+F2 hides / shows the HUD, Ctrl+F3 the audio panel,
-    Ctrl+F7 coding mode, Ctrl+F8 the eyes."""
+    Ctrl+F7 coding mode, Ctrl+F8 the eyes, Ctrl+F10 team mode."""
     if _state["listener"] is not None:
         return  # already running
     listener = keyboard.GlobalHotKeys({HOTKEY: toggle_chat_box, HUD_HOTKEY: toggle_hud, MIC_HOTKEY: toggle_mic,
-                                       CODING_HOTKEY: toggle_coding, EYES_HOTKEY: toggle_eyes})
+                                       CODING_HOTKEY: toggle_coding, EYES_HOTKEY: toggle_eyes, TEAM_HOTKEY: toggle_team})
     listener.daemon = True
     listener.start()
     _state["listener"] = listener

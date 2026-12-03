@@ -225,9 +225,13 @@ def main():
     hud.start(on_click=ai_assistant.toggle_chat_box)
     telegram_listener.start()
     health_monitor.start()
+    # game mode starting / ending, said beside the orb (the owner's wish 2026-12-01: a false "game" from a full card is seen)
+    voice_guard.notices.append(lambda key, fields: hud.say(
+        i18n.get(ai_assistant.current_language(), key, **fields), seconds=15))
     voice_guard.start()
     coding_mode.coding_server.cleanup()    # a coding model's server an earlier Umay left (it is off outside coding mode)
     planner_server.cleanup()               # the same for the CPU planner's (10 GB of private RAM)
+    ai_assistant.team_mode.resume()        # a team window still open from before a restart: team mode on again
     voice_session.stay_open = coding_mode.voice_wanted   # coding mode's voice button keeps the conversation open
     voice_session.on_listen = local_llm.warm             # "Hey Umay": the big model starts while she listens
     voice_session.setup(answer=lambda chat, text: _voice_answer(chat, text),

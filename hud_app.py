@@ -680,6 +680,22 @@ def rate(bps):
     return f"{bps:.0f} B/s"
 
 
+def cooling_row(cooling):
+    """Return two (label, value, colour_key) tuples for the cooling section of the vitals panel."""
+    if cooling is None:
+        return [("FANS", "OFF", "muted"), ("CPU", "—", "muted")]
+    rpm = cooling.get("rpm") or [None, None]
+    rpm_str = "·".join(str(r) if r is not None else "—" for r in rpm[:2])
+    fans_key = "hot" if cooling.get("level") == "full" else "text"
+    cpu = cooling.get("cpu")
+    if cpu is None:
+        cpu_val, cpu_key = "—", "muted"
+    else:
+        cpu_val = f"{cpu:.0f}°C"
+        cpu_key = "mint" if cpu < 70 else "amber" if cpu < 85 else "hot"
+    return [("FANS", rpm_str, fans_key), ("CPU", cpu_val, cpu_key)]
+
+
 class VitalsPanel(Panel):
     NAME, SLOT, SIZE, INDEX, TITLE = "vitals", "top-right", (432, 500), "02", "SYSTEM VITALS"
     cpu = "CPU"
@@ -727,11 +743,14 @@ class VitalsPanel(Panel):
         rule(p, 26, 420, w - 52)
         up = int(d["uptime"])
         f = font(12, 400, mono=True)
-        for i, (lab, val) in enumerate((("NET ↓", rate(d["down"])), ("NET ↑", rate(d["up"])),
-                                        ("UP", f"{up // 3600:02}:{up % 3600 // 60:02}:{up % 60:02}"))):
+        cooling = d.get("cooling")
+        fans, cpu = cooling_row(cooling)
+        for i, (lab, val, key) in enumerate((fans, cpu,
+                                             ("UP", f"{up // 3600:02}:{up % 3600 // 60:02}:{up % 60:02}", "text"))):
+
             x = 26 + i * 132
             lw = text(p, x, 452, lab + " ", f, C["muted"])
-            text(p, x + lw, 452, val, f, C["text"])
+            text(p, x + lw, 452, val, f, C[key])
 
 
 class StoragePanel(Panel):

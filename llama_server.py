@@ -20,6 +20,13 @@ code: the repo is public.
 Since 2026-11-22 the owner's model is Inkling 2 Mini Uncensored (IQ3_S, its looped layers on the card, llama.cpp b12623),
 kept up all the time (UMAY_LOCAL_IDLE_MINUTES=0) and stopped only for a game; the plan in the project memory note
 `inkling-2-mini-2026-11-22`.
+
+Team mode's model (owner's choice 2026-12-01, after development/model_tests/TEAM_RACE_RESULTS.md): while team mode is on
+(team_state.on(), in Umay's main process: every caller of ensure is there; the HUD only reads the json) the server runs UMAY_TEAM_LLAMA_MODEL with UMAY_TEAM_LLAMA_EXTRA added
+to UMAY_LLAMA_ARGS (official Bonsai PTQ1_0-mtp + `--spec-type draft-mtp`: 2.2x faster at coding, ~600 MiB more VRAM),
+and the normal model again when it ends. Either setting empty, or the file missing: the normal model all along.
+ensure() restarts the server when the one running is not the one wanted now (the running one is in llama_server.json),
+but never under a request of Umay's own: it then keeps the old one and says so (False); the next call switches.
 """
 import hashlib
 import json
@@ -34,6 +41,8 @@ from pathlib import Path
 import psutil
 import requests
 
+import team_state
+
 PORT_DEFAULT = 52627
 CONTEXT_DEFAULT = 24576
 START_SECONDS = 240
@@ -44,7 +53,7 @@ DEFAULT_ARGS = "-cmoe --spec-type draft-mtp --spec-draft-n-max 3 --cache-ram 204
 
 hold = {"on": False}          # a game has the machine: ensure() refuses
 _lock = threading.RLock()
-_state = {"pid": 0, "vram_mb": 0.0, "inflight": 0, "last": 0.0, "starting": False, "last_vram_mb": 0.0}
+_state = {"pid": 0, "vram_mb": 0.0, "inflight": 0, "last": 0.0, "starting": False, "last_vram_mb": 0.0, "model": ""}
 BUSY_SECONDS = 5              # like local_llm: the GPU load right after a reply is still partly ours
 VRAM_GUESS_MB = 6900          # Inkling 2 Mini IQ3_S as the owner runs it (6.81 GB measured 2026-11-22), before a first start
 
@@ -57,8 +66,27 @@ def exe():
     return Path(_env("UMAY_LLAMA_EXE", "llama-server.exe"))
 
 
-def model_path():
+def normal_model():
     return Path(_env("UMAY_LLAMA_MODEL", "model.gguf"))
+
+
+def team_model():
+    """UMAY_TEAM_LLAMA_MODEL while team mode is on and the file is there, else None."""
+    name = _env("UMAY_TEAM_LLAMA_MODEL")
+    if not name or not team_state.on():
+        return None
+    path = Path(name)
+    return path if path.is_file() else None
+
+
+def model_path():
+    """The model wanted now: the team's while team mode is on (team_model), else UMAY_LLAMA_MODEL."""
+    return team_model() or normal_model()
+
+
+def extra_args():
+    """UMAY_TEAM_LLAMA_EXTRA, only with the team's model."""
+    return shlex.split(_env("UMAY_TEAM_LLAMA_EXTRA"), posix=False) if team_model() else []
 
 
 def available():
@@ -123,7 +151,7 @@ def command():
     return [str(exe()), "-m", str(model_path()), "-c", str(context()), "--fit", "off", *thinking(), "--jinja",
             "--host", "127.0.0.1", "--port", str(port()), "-ngl", "99", "-np", "1", "--alias", SERVED_NAME,
             *(["--slot-save-path", str(slots_dir())] if slots_on() else []),
-            *shlex.split(_env("UMAY_LLAMA_ARGS", DEFAULT_ARGS), posix=False)]
+            *shlex.split(_env("UMAY_LLAMA_ARGS", DEFAULT_ARGS), posix=False), *extra_args()]
 
 
 def answers(timeout=1.0):
@@ -142,7 +170,8 @@ def _save():
     """The pid and the VRAM it took, for the HUD: it is a process of its own and reads them through vram_mb()."""
     try:
         _state_file().parent.mkdir(parents=True, exist_ok=True)
-        _state_file().write_text(json.dumps({"pid": _state["pid"], "vram_mb": _state["vram_mb"]}), encoding="utf-8")
+        _state_file().write_text(json.dumps({"pid": _state["pid"], "vram_mb": _state["vram_mb"], "model": _state["model"]}),
+                                 encoding="utf-8")
     except OSError:
         pass
 
@@ -151,6 +180,7 @@ def _load():
     try:
         data = json.loads(_state_file().read_text(encoding="utf-8"))
         _state["pid"], _state["vram_mb"] = int(data["pid"]), float(data["vram_mb"])
+        _state["model"] = str(data.get("model") or "")
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
@@ -269,7 +299,7 @@ def stop(force=False):
                 process.kill()
             except (psutil.Error, OSError):
                 pass
-        _state["pid"], _state["vram_mb"] = 0, 0.0
+        _state["pid"], _state["vram_mb"], _state["model"] = 0, 0.0, ""
         try:
             _state_file().unlink(missing_ok=True)
         except OSError:
@@ -277,15 +307,32 @@ def stop(force=False):
         return True
 
 
+def running_model():
+    """The model file of the server running now ("" when none). One started by a Umay from before 2026-12-01 wrote no
+    name: it is the normal model."""
+    if not _alive():
+        return ""
+    return _state["model"] or str(normal_model())
+
+
+def serves_wanted():
+    """The running server has the model wanted now (model_path): team mode's or the normal one."""
+    return running_model() == str(model_path())
+
+
 def ensure():
-    """Makes the server answer (blocks up to START_SECONDS; the model is mapped, so the process is up in seconds but
-    its first replies page experts in from the disk). Raises requests.ConnectionError when it can't: no files, a
-    game has the machine, or it doesn't come up."""
+    """Makes the server answer with the model wanted now (blocks up to START_SECONDS; the model is mapped, so the process
+    is up in seconds but its first replies page experts in from the disk). True when it does; False when another model
+    answers and a request of Umay's own is in flight (it isn't cut off: a later call switches). Raises
+    requests.ConnectionError when it can't: no files, a game has the machine, or it doesn't come up."""
     if hold["on"]:
         raise requests.ConnectionError("a game has the machine: the local model stays off")
     with _lock:
         if _alive() and answers():
-            return
+            if serves_wanted():
+                return True
+            if _state["inflight"]:
+                return False
         if not available():
             raise requests.ConnectionError("llama-server.exe or its model isn't where the settings say")
         stop(force=True)
@@ -294,6 +341,7 @@ def ensure():
             _start()
         finally:
             _state["starting"] = False
+        return True
 
 
 def _start():
@@ -307,14 +355,15 @@ def _start():
         with open(home / "llama_server.log", "ab") as log:    # the child keeps its own copy of the handle
             # its own lines carry only the seconds since it started: this line says when that was
             log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} llama-server starting, RAM cap {ram_cap_gb():g} GB, "
-                      f"args: {_env('UMAY_LLAMA_ARGS', DEFAULT_ARGS)}\n".encode("utf-8"))
+                      f"model: {model_path().name}, args: {_env('UMAY_LLAMA_ARGS', DEFAULT_ARGS)} "
+                      f"{' '.join(extra_args())}\n".encode("utf-8"))
             log.flush()
             process = subprocess.Popen(
                 command(), cwd=str(exe().parent), stdout=log, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError as e:
         raise requests.ConnectionError(f"llama-server didn't start: {e}") from None
-    _state["pid"] = process.pid
+    _state["pid"], _state["model"] = process.pid, str(model_path())
     deadline = time.monotonic() + START_SECONDS
     while time.monotonic() < deadline and process.poll() is None:
         if hold["on"]:
@@ -430,9 +479,9 @@ def save_prefix(system):
 
 def post_chat(body, timeout=300):
     """POSTs an OpenAI-style chat body (starting the server first if needed); the Response. The server is not
-    ended meanwhile."""
-    ensure()
+    ended meanwhile (nor switched to team mode's model: ensure and the count under one lock)."""
     with _lock:
+        ensure()
         _state["inflight"] += 1
     try:
         return requests.post(chat_url(), json={**body, "model": SERVED_NAME, "stream": False}, timeout=timeout)

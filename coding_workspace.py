@@ -76,14 +76,15 @@ def closed_folders():
     return found
 
 
-def why_closed(folder):
-    """A sentence when `folder` can't be the coding model's workspace, else None."""
+def why_closed(folder, closed_list=None):
+    """A sentence when `folder` can't be the coding model's workspace, else None. `closed_list` (team mode, team_core):
+    the folders closed instead of closed_folders(), and Umay's source is then not closed by itself."""
     folder = Path(folder)
     if not folder.is_dir():
         return "That is not a folder."
-    if is_umay_source(folder):
+    if closed_list is None and is_umay_source(folder):
         return "That is Umay's own code: the coding model has no authority over it."
-    for closed in closed_folders():
+    for closed in (closed_folders() if closed_list is None else closed_list):
         if _inside(folder, closed):
             return f"That is inside {closed}, which is closed to the coding model."
         if _inside(closed, folder):
@@ -306,7 +307,9 @@ class Workspace:
             raise WorkspaceError(f"{rel} is outside the folder; only paths inside it are allowed. This is final: do not look for a way around it; finish and say so.")
         if secret(target):
             raise WorkspaceError(f"{rel} is a secrets file: it is never read or written. This is final: do not look for a way around it; finish and say so.")
-        for closed in closed_folders():
+        if self.private(target):
+            raise WorkspaceError(f"{rel} is private data: it is never read or written. This is final: do not look for a way around it; finish and say so.")
+        for closed in self.closed():
             if _inside(target, closed):
                 raise WorkspaceError(f"{rel} is in a folder that is closed to you. This is final: do not look for a way around it; finish and say so.")
         if must_exist and not target.exists():
@@ -316,6 +319,20 @@ class Workspace:
     def rel(self, target):
         return Path(target).relative_to(self.root).as_posix()
 
+    # hooks (team mode, team_core.TeamWorkspace, changes them; coding mode keeps these)
+
+    def closed(self):
+        """The folders no path may be in."""
+        return closed_folders()
+
+    def private(self, target):
+        """True for a path that is never listed, searched, read or written beyond the secrets files."""
+        return False
+
+    def test_env(self):
+        """The environment of a test run (None: this process's own)."""
+        return None
+
     # reading
 
     def list_dir(self, rel="."):
@@ -324,7 +341,7 @@ class Workspace:
             raise WorkspaceError(f"{rel} is a file, not a folder.")
         entries = []
         for child in sorted(target.iterdir(), key=lambda c: (c.is_file(), c.name.lower())):
-            if child.name in SKIP_DIRS or secret(child):
+            if child.name in SKIP_DIRS or secret(child) or self.private(child):
                 continue
             entries.append(child.name + ("/" if child.is_dir() else ""))
         more = len(entries) - LIST_ENTRIES
@@ -379,10 +396,10 @@ class Workspace:
 
     def _walk(self, base):
         for dirpath, dirs, names in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not self.private(Path(dirpath) / d))
             for name in sorted(names):
                 path = Path(dirpath) / name
-                if not secret(path):
+                if not secret(path) and not self.private(path):
                     yield path
 
     # writing
@@ -468,7 +485,7 @@ class Workspace:
         before = self._tree()
         try:
             done = subprocess.run(command, cwd=str(self.root), capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=TEST_SECONDS, stdin=subprocess.DEVNULL,
+                                  errors="replace", timeout=TEST_SECONDS, stdin=subprocess.DEVNULL, env=self.test_env(),
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             output = (done.stdout or "") + (done.stderr or "")
             head = (f"Tests {'passed' if done.returncode == 0 else 'FAILED'} (exit {done.returncode})"
