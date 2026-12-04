@@ -203,7 +203,11 @@ def quiet():
     """Background work that loads models of its own (the memory's reading) may run: no reply for idle_minutes()
     (dormant), so it doesn't stack on the talker and the voice. 2026-11-11: the memory's work right after each talk
     (a second NPU server, 5.4 GB, and Whisper's stand-in, 2.6 GB) took the RAM to 97%. idle_minutes() 0: whenever
-    no reply is being made, as before."""
+    no reply is being made, as before. Library mode (quiet_modes, 2026-12-03): never, so nothing heats the PC
+    unasked."""
+    import quiet_modes
+    if quiet_modes.library():
+        return False
     return not answering() and (idle_minutes() == 0 or dormant()) and not _coding_running()   # the card is the coding model's
 
 

@@ -24,13 +24,13 @@ main thread, and a crash here never takes Umay down.
 
 stdin (from Umay), one JSON object per line: {"state": "idle|listening|thinking|researching|working|
 speaking"}, {"level": 0..1} (her voice while she speaks), {"say": text, "id": n, "seconds": s},
-{"visible": bool}, {"muted": bool} (she isn't listening), {"game": bool} (game mode: the vitals say so), {"open": panel, "toggle": bool} (its detail view; "audio":
+{"visible": bool}, {"muted": bool} (she isn't listening), {"game": bool} (game mode: the vitals say so), {"library": bool} (library mode: a book beside the orb, a click sends "library_off"), {"open": panel, "toggle": bool} (its detail view; "audio":
 Ctrl+F3's panel, hud_audio.py), {"balances": {"openrouter", "tavily"}}, {"disk": {"running", "progress"}},
 {"disk_result": {"id", "text", "ok"}}, {"audio": {...}} (the audio panel's state). Its end (Umay closed) ends the HUD.
 stdout (to Umay): {"event": "ready"}, {"event": "click"} (the orb), {"event": "say_click", "id": n},
 {"orb": [x, y, w, h]} (where the orb is, Qt's logical px), {"event": "balances" | "disk_state" | "disk_scan"},
 {"event": "disk_delete", "id": item id}, {"event": "audio_state", "scan": bool},
-{"event": "audio_set", "input" | "output": name, "muted": bool}.
+{"event": "audio_set", "input" | "output": name, "muted": bool}, {"event": "library_off"} (the book clicked).
 
 Saved in %LOCALAPPDATA%\\Umay\\hud.json (UMAY_HUD_FILE). Log: %LOCALAPPDATA%\\Umay\\hud.log.
 """
@@ -1057,6 +1057,56 @@ class MutedMic(QWidget):
         p.end()
 
 
+class LibraryBadge(QWidget):
+    """An open book in the column above the panels button while library mode is on (quiet_modes, the owner's wish
+    2026-12-03: no work of her own, no voice). Above the microphone and the "!" when they show. A click turns the
+    mode off (the "library_off" event)."""
+
+    SIZE, MARGIN, GAP = PanelsButton.SIZE, PanelsButton.MARGIN, 8
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowStaysOnBottomHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.on = False
+        self.on_click = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setToolTip("Library mode: no work of her own, no voice. Click: turn it off")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.relocate(2)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self.on_click is not None:
+            self.on_click()
+
+    def relocate(self, slot):
+        g = QGuiApplication.primaryScreen().availableGeometry()
+        self.move(g.x() + g.width() - self.SIZE - self.MARGIN,
+                  g.y() + g.height() - slot * self.SIZE - self.MARGIN - (slot - 1) * self.GAP)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = self.SIZE
+        p.setBrush(QColor(17, 6, 7, 200))
+        p.setPen(QPen(color(C["soft"], 0.7), 1.2))
+        p.drawEllipse(QRectF(1, 1, s - 2, s - 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(color(C["soft"], 0.95), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        c, top, bottom = s / 2, s * 0.32, s * 0.70
+        for side in (-1, 1):  # the two pages of an open book
+            outer = c + side * s * 0.25
+            path = QPainterPath(QPointF(c, top + 2))
+            path.quadTo(QPointF((c + outer) / 2, top - 2), QPointF(outer, top))
+            path.lineTo(QPointF(outer, bottom - 2))
+            path.quadTo(QPointF((c + outer) / 2, bottom - 4), QPointF(c, bottom))
+            p.drawPath(path)
+        p.drawLine(QPointF(c, top + 2), QPointF(c, bottom))
+        p.end()
+
+
 class AlertBadge(QWidget):
     """An amber "!" above the muted microphone (in its spot while she listens): what Windows undid of the owner's
     trimming (windows_watch.alerts), until marked seen. Told aloud it was easy to miss (the owner, 2026-11-15).
@@ -1419,10 +1469,16 @@ def main(umay_pid=0):
     mic.on_click = lambda: open_detail("audio", toggle=True)
     alert = AlertBadge(store)
 
+    library = LibraryBadge()
+    library.on_click = lambda: send({"event": "library_off"})
+
     def stack():
-        """The "!" above the microphone while that shows, in its spot otherwise; shown while anything is unseen."""
+        """The "!" above the microphone while that shows, in its spot otherwise; shown while anything is unseen.
+        The library book above both."""
         alert.relocate(mic.isVisible())
         alert.setVisible(shown["on"] and bool(alert.unseen()))
+        library.relocate(2 + mic.isVisible() + alert.isVisible())
+        library.setVisible(shown["on"] and library.on)
     alert.on_change = stack
 
     def got_alerts(items):
@@ -1513,6 +1569,9 @@ def main(umay_pid=0):
             toast.show_text(str(m["say"]), m.get("id"), float(m.get("seconds", 10)))
         if "visible" in m:
             show_all(bool(m["visible"]))
+        if "library" in m:
+            library.on = bool(m["library"])
+            stack()
         if "muted" in m:
             mic.muted = bool(m["muted"])
             mic.setVisible(shown["on"] and mic.muted)

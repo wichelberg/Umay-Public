@@ -64,6 +64,8 @@ import style
 import system_tools
 import task_plan
 import team_mode
+import quiet_modes
+import exam_mode
 import team_state
 import tool_pick
 import voice
@@ -1014,6 +1016,11 @@ def _send_message(chat, user_text, source="other"):
         gmail_tools.mark_private()
     browser_tools.new_request(user_text)
     window_tools.new_request()
+    mode_answer = quiet_modes.command(user_text, current_language(), exam_mode.enter)
+    if mode_answer:  # "/library", "/exam", "kütüphane modunu aç": no model (quiet_modes, exam_mode)
+        hud.library(quiet_modes.library())
+        messages.append({"role": "assistant", "content": mode_answer})
+        return mode_answer
     look = eyes.command(user_text, max_words=6)
     if look:  # "eyes on / off": no model needed, and the small one might not call it right
         answer = eyes.switch(look)
@@ -2349,7 +2356,15 @@ def wire_hud():
     hud.on("disk_state", _hud_disk_state)
     hud.on("disk_scan", _hud_disk_scan)
     hud.on("disk_delete", _hud_disk_delete)
+    hud.on("library_off", _hud_library_off)
     disk_watch.listen(_hud_disk_state)
+
+
+def _hud_library_off(_event):
+    """The library book beside the orb clicked: library mode off, said there."""
+    text = quiet_modes.command("/library off", current_language())
+    hud.library(False)
+    hud.say(text, seconds=8)
 
 
 def ask_flash(prompt, what="", source="disk"):

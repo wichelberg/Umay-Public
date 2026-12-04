@@ -32,11 +32,14 @@ Measured on the RTX 5070 Laptop: loaded but idle models changed neither power (1
 temperature nor clocks; what they cost is ~5 GB of VRAM, which a game may need (it then stutters).
 Mode changes are written to voice_home/voice_guard.log.
 """
+import ctypes
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -82,6 +85,13 @@ RVC_GPU_MB = 2100
 # VRAM used by others (all of it minus our models) that means a big program: the desktop, browser and
 # overlays take 0.5-1.2 GB here (measured in voice_guard.log), a game 3 GB and more.
 OTHERS_GAME_MB = 2500
+# One other program's share of the NVIDIA card's 3D engine (Windows' per-process "GPU Engine" counters) that makes the
+# load not ours even while a model of ours works (UMAY_GAME_3D_BUSY). 2026-12-04: ONCE_HUMAN started while the big model
+# answered memory requests back to back; the model kept its 6.8 GB, the game got only 810 MB (so OTHERS_GAME_MB never saw
+# it, the card at 96% stayed under MEMORY_FULL) and its 94% load was taken as ours for ~5 minutes. Measured: the desktop's
+# dwm ~4%, the game 34-97% (34 in a menu: the line keeps a margin under it). Browsers are pinned to the AMD GPU, so they
+# don't show on the card. Our models use the CUDA / compute engines, not 3D.
+OTHERS_3D_BUSY = 20
 # In a game, the VRAM above which the local model is unloaded too, after the voice models (the owner's
 # rule, 2026-11-02: Whisper first; if it is still tight, the local model as well).
 GAME_VRAM_LIMIT_MB = 7000
@@ -166,18 +176,21 @@ def llm_must_go(reading, voice_mb, limit=None):
 
 
 def step(state, reading, now, plugged, ours_busy, ours_mb, preload=True, need=None, hits_needed=BUSY_HITS,
-         room_share=MEMORY_ROOM):
+         room_share=MEMORY_ROOM, others_3d=0.0):
     """The mode for this reading (pure: no GPU, no workers). ours_busy: a model is working right now,
     so the GPU load is partly ours; ours_mb: VRAM our loaded models take; need: VRAM the models loaded
     ahead take together (default: Whisper and Chatterbox); hits_needed: busy readings in a row for a game;
-    room_share: the share of the card the models loaded ahead may fill (BIG_MODEL_ROOM for the big model)."""
+    room_share: the share of the card the models loaded ahead may fill (BIG_MODEL_ROOM for the big model);
+    others_3d: the busiest other program's share of the card's 3D engine (%, _Engines)."""
     if reading is None:  # no nvidia-smi: nothing to judge by
         return state.mode
     busy_limit = _setting("UMAY_TTS_GPU_BUSY", 40)
     temp_limit = _setting("UMAY_HEALTH_GPU_TEMP", 87)
     # While a model of ours works the load is taken as ours, unless the VRAM beyond our models shows
-    # another big program (a game starting while ours load): then it counts all the same.
-    ours_only = ours_busy and reading.mem_used - ours_mb < OTHERS_GAME_MB
+    # another big program (a game starting while ours load), or another program draws on the card's 3D
+    # engine (a game our model leaves no VRAM to): then it counts all the same.
+    ours_only = (ours_busy and reading.mem_used - ours_mb < OTHERS_GAME_MB
+                 and others_3d < _setting("UMAY_GAME_3D_BUSY", OTHERS_3D_BUSY))
     others_busy = busy_limit > 0 and not ours_only and reading.util >= busy_limit
     state.hits = state.hits + 1 if others_busy else 0
     if state.hits >= hits_needed or reading.temp >= temp_limit or reading.mem_used >= memory_full() * reading.mem_total:
@@ -312,6 +325,107 @@ class _Nvml:
 
 
 _nvml = _Nvml()
+
+
+class _CounterValue(ctypes.Structure):     # PDH_FMT_COUNTERVALUE as a double
+    _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+
+class _CounterItem(ctypes.Structure):      # PDH_FMT_COUNTERVALUE_ITEM_W
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _CounterValue)]
+
+
+class _Engines:
+    """Each program's load on the NVIDIA card's engines, from Windows' "\\GPU Engine(*)\\Utilization Percentage" counters
+    through PDH (in this process, ~2 ms a reading, measured 2026-12-04 with 645 engine instances). NVML's per-process
+    numbers aren't there on a WDDM laptop. The card is the adapter (LUID) that has a CUDA engine: only NVIDIA's has one
+    (the AMD iGPU drives the desktop). A rate needs two readings, so read it on every guard reading. Any failure: 0.0."""
+    NAME = re.compile(r"pid_(\d+)_luid_(0x[0-9a-fA-F]+_0x[0-9a-fA-F]+)_phys_\d+_eng_\d+_engtype_(\w+)")
+    PDH_MORE_DATA = 0x800007D2
+    PDH_FMT_DOUBLE = 0x200
+
+    def __init__(self):
+        self._pdh = self._query = self._counter = None
+        self._tried = False
+
+    def _open(self):
+        self._tried = True
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            query, counter = ctypes.c_void_p(), ctypes.c_void_p()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) == 0 and pdh.PdhAddEnglishCounterW(
+                    query, "\\GPU Engine(*)\\Utilization Percentage", 0, ctypes.byref(counter)) == 0:
+                self._pdh, self._query, self._counter = pdh, query, counter
+        except (OSError, AttributeError):
+            pass
+
+    def _items(self):
+        """[(pid, luid, engine type, %)] of the last two collections; [] the first time."""
+        pdh = self._pdh
+        if pdh.PdhCollectQueryData(self._query) != 0:
+            return []
+        size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+        rc = pdh.PdhGetFormattedCounterArrayW(self._counter, self.PDH_FMT_DOUBLE, ctypes.byref(size),
+                                              ctypes.byref(count), None)
+        if rc & 0xFFFFFFFF != self.PDH_MORE_DATA or not size.value:
+            return []
+        buf = ctypes.create_string_buffer(size.value)
+        if pdh.PdhGetFormattedCounterArrayW(self._counter, self.PDH_FMT_DOUBLE, ctypes.byref(size),
+                                            ctypes.byref(count), buf) != 0:
+            return []
+        items, out = ctypes.cast(buf, ctypes.POINTER(_CounterItem)), []
+        for i in range(count.value):
+            m = self.NAME.match(items[i].szName or "")
+            if m and items[i].FmtValue.CStatus == 0:
+                out.append((int(m.group(1)), m.group(2).lower(), m.group(3).lower(), items[i].FmtValue.doubleValue))
+        return out
+
+    def others_3d(self):
+        """The busiest 3D engine share (%) of one program other than Umay's own processes on the NVIDIA card."""
+        if not self._tried:
+            self._open()
+        if self._pdh is None:
+            return 0.0
+        try:
+            items = self._items()
+            cards = {luid for _, luid, engine, _ in items if engine == "cuda"}
+            if not cards:   # no CUDA engine seen (no model of ours up): not needed, the load isn't ours then
+                return 0.0
+            per_pid = {}
+            for pid, luid, engine, value in items:
+                if engine == "3d" and luid in cards:
+                    per_pid[pid] = per_pid.get(pid, 0.0) + value
+            busy = {pid: value for pid, value in per_pid.items() if value >= 5}
+            if busy:   # Umay's own process tree only looked up when someone draws on the card (it walks every process)
+                ours = _own_pids()
+                busy = {pid: value for pid, value in busy.items() if pid not in ours}
+            return min(100.0, max(busy.values(), default=0.0))
+        except (OSError, ValueError):
+            return 0.0
+
+
+OWN_PIDS_SECONDS = 30
+_own = {"pids": set(), "at": None}
+
+
+def _own_pids():
+    """Umay's own processes: this one, its parent (the frozen exe's launcher) and their children (HUD, workers). Looked up
+    again every OWN_PIDS_SECONDS: during a game it is asked every second and it walks every process."""
+    now = time.monotonic()
+    if _own["at"] is not None and now - _own["at"] < OWN_PIDS_SECONDS:
+        return _own["pids"]
+    try:
+        me = psutil.Process()
+        parent = me.parent()
+        root = parent if parent and parent.name().lower() == me.name().lower() else me
+        pids = {root.pid, *(c.pid for c in root.children(recursive=True))}
+    except psutil.Error:
+        pids = {os.getpid()}
+    _own.update(pids=pids, at=now)
+    return pids
+
+
+_engines = _Engines()
 
 
 def _read_gpu():
@@ -515,9 +629,11 @@ def _loop():
             room_for = llm_mb or (llama_server.expected_vram_mb() if local_llm.llama() else 0)
             need = need_mb(voice.local_tts.on_gpu(), local_llm.on(), room_for, stt=not npu.asr_ready())
             share = big_model_room() if local_llm.llama() else MEMORY_ROOM
-            mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need, busy_hits(), share)
+            others_3d = _engines.others_3d()   # every reading: a rate needs the one before
+            mode = step(_state, reading, time.monotonic(), plugged, _ours_busy(), ours, preload, need, busy_hits(), share,
+                        others_3d)
             if mode != before:
-                _log(f"{before} -> {mode} ({reading})")
+                _log(f"{before} -> {mode} ({reading}, another program's 3D load {others_3d:.0f}%)")
                 notice = game_notice(before, mode, reading)
                 for show in notices if notice else ():
                     show(*notice)

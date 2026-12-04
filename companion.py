@@ -56,6 +56,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import paths
+import quiet_modes
 
 TICK_SECONDS = 15
 NEWS_MINUTES = 10
@@ -163,6 +164,8 @@ def route(level, kind, s):
     something up a moment ago), starting (Umay just started and her voice / the room's level isn't ready yet:
     it waits for them rather than writing, 2026-11-04)."""
     urgent = level == "urgent"
+    if s.get("library"):  # library mode (quiet_modes): never aloud, never a call; written at the PC, Telegram when away
+        return "hold" if s["away"] else "wait" if s["busy"] else "write"
     if s["away"]:
         return "call" if urgent and not (s["quiet"] and kind in ("news", "markets")) else "hold"
     if s["busy"]:
@@ -377,7 +380,7 @@ class Companion:
                 "can_speak": st["can_speak"] and room is not None,
                 "starting": time.time() - self.started < STARTUP_WAIT_SECONDS,
                 "recent": time.time() - self.last_said < GAP_MINUTES * 60, "mic": mic, "room": room,
-                "idle": st["idle"]}
+                "idle": st["idle"], "library": quiet_modes.library()}
 
     # words ---------------------------------------------------------------------------------------------------
 
@@ -905,6 +908,9 @@ class Companion:
     def tick(self):
         s = self._situation()
         self._presence(s)
+        if s.get("library"):  # library mode (quiet_modes): only what the owner set up (alarms, watches) is delivered;
+            self._deliver(s)  # no news, greeting, break, plan or style work of her own
+            return
         self._morning(s)
         jobs = [("news", NEWS_MINUTES, lambda: self._news(s)), ("markets", MARKETS_MINUTES, self._markets),
                 ("weather", WEATHER_MINUTES, self._weather), ("battery", 1, self._battery)]

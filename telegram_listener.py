@@ -65,6 +65,8 @@ PC
 /ara (/call)  I call you
 /sessiz (/quiet)  no calls until the morning; /sessiz 3 for 3 hours; /sessiz kapat to undo
 /kredi (/credits)  OpenRouter credit left
+/library (/kutuphane)  library mode: no work of my own, no voice, no calls; again to turn it off
+/exam (/sinav)  exam mode: I close everything and save the battery; Ctrl+F1 + /exam on the PC brings me back
 
 Me
 /tarz (/style)  my style rules; /tarz öner sends proposals now; /tarz sil 2 or /tarz sil hepsi removes

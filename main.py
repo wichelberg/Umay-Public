@@ -8,6 +8,10 @@ if __name__ == "__main__" and "--hud" in sys.argv:  # the HUD's own process (hud
     import hud_app
 
     sys.exit(hud_app.main(int(sys.argv[-1]) if sys.argv[-1].isdigit() else 0))
+if __name__ == "__main__" and "--exam" in sys.argv:  # exam mode's stand-in (exam_mode.start_stub): Ctrl+F1 + /exam brings Umay back
+    import exam_mode
+
+    sys.exit(exam_mode.stub_main(sys.argv[sys.argv.index("--exam") + 1:]))
 if __name__ == "__main__" and "--memory" in sys.argv:  # the memory editor's own process (memory_editor.open_editor)
     import memory_editor
 
@@ -26,6 +30,7 @@ import coding_mode
 import companion
 import config_loader
 import eyes
+import exam_mode
 import face
 import conversation_memory
 import disk_actions
@@ -39,6 +44,7 @@ import local_llm
 import memory_cortex
 import npu
 import pc_tools
+import quiet_modes
 import planner_server
 import price_alerts
 import transfer_watch
@@ -214,6 +220,9 @@ def _voice_answer(chat, text):
 
 
 def main():
+    if quiet_modes.exam():  # started during exam mode (e.g. the PC restarted): nothing of hers runs, the stand-in waits
+        exam_mode.start_stub(delay=0)
+        return
     if not only_instance():
         print("Umay is already running.")
         return

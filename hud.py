@@ -20,6 +20,7 @@ import threading
 import time
 
 import paths
+import quiet_modes
 
 STATES = {None: "idle", "listen": "listening", "think": "thinking", "research": "researching", "work": "working",
           "talk": "speaking"}
@@ -100,6 +101,8 @@ def _read(proc):
             _state["anchor"] = tuple(event["orb"])
         elif event.get("event") == "ready":
             _state["restarts"] = 0
+            if quiet_modes.library():  # the book beside the orb, after a HUD (re)start too (it starts without)
+                library(True)
         elif event.get("event") in _state["handlers"]:
             threading.Thread(target=_handle, args=(event,), daemon=True).start()
     proc.stdout.close()
@@ -138,6 +141,11 @@ def game(on):
         return
     _state["game"] = on
     _send({"game": on})
+
+
+def library(on):
+    """Thread-safe: library mode (quiet_modes) on / off: the book beside the orb."""
+    _send({"library": bool(on)})
 
 
 def open_detail(name):

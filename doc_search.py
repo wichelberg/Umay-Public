@@ -305,8 +305,11 @@ def search_documents(query: str, folder: str = "") -> str:
 def _away():
     try:
         import companion
+        import quiet_modes
         import system_tools
         import voice
+        if quiet_modes.library():  # library mode: no background work that heats the PC
+            return False
         return system_tools.idle_seconds() >= companion.away_seconds() and not voice.gaming["on"]
     except Exception:
         return False
